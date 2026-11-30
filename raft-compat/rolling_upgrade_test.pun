@@ -1,0 +1,277 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import fmt, testing, time
+import "github.com/orkhan-huseyn/raftpunk" as raft
+import "github.com/hashicorp/raft" as raftprevious
+import "github.com/orkhan-huseyn/raftpunk/raft-compat/testcluster" as testcluster
+import "github.com/orkhan-huseyn/raftpunk/raft-compat/utils" as utils
+import "github.com/stretchr/testify/require" as require
+
+struct upgradeTestCase:
+    Name: str
+    Leave: func(ref testing.T, testcluster.RaftCluster, str)
+
+# TestRaft_RollingUpgrade This test perform a rolling upgrade by adding a new node,
+# wait for it to join the cluster and remove one of the old nodes, until all nodes
+# are cycled
+func TestRaft_RollingUpgrade(t: ref testing.T):
+    tcs := [
+        upgradeTestCase(
+            Name="leave before shutdown",
+            Leave=(t, cluster, id) ->
+                fr := (cluster.GetLeader().GetRaft() as ref raftprevious.Raft).RemoveServer(raftprevious.ServerID(id), 0, 0)
+                utils.WaitFuture(t, fr)
+                f := (cluster.Raft(id) as ref raftprevious.Raft).Shutdown()
+                utils.WaitFuture(t, f)
+            ,
+        ),
+        upgradeTestCase(
+            Name="leader transfer",
+            Leave=(t, cluster, id) ->
+                if cluster.GetLeader().GetLocalID() == id:
+                    transfer := (cluster.Raft(id) as ref raftprevious.Raft).LeadershipTransfer()
+                    utils.WaitFuture(t, transfer)
+                    utils.WaitForNewLeader(t, id, cluster)
+                switch type(cluster.GetLeader().GetRaft()):
+                    case ref raftprevious.Raft:
+                        fr := (cluster.GetLeader().GetRaft() as ref raftprevious.Raft).RemoveServer(raftprevious.ServerID(id), 0, 0)
+                        utils.WaitFuture(t, fr)
+                        f := (cluster.Raft(id) as ref raftprevious.Raft).Shutdown()
+                        utils.WaitFuture(t, f)
+                    case ref raft.Raft:
+                        fr := (cluster.GetLeader().GetRaft() as ref raft.Raft).RemoveServer(raft.ServerID(id), 0, 0)
+                        utils.WaitFuture(t, fr)
+                        f := (cluster.Raft(id) as ref raftprevious.Raft).Shutdown()
+                        utils.WaitFuture(t, f)
+            ,
+        ),
+    ]
+
+    for tc in tcs:
+        t.Run(tc.Name, (t) ->
+            initCount := 3
+            cluster := testcluster.NewPreviousRaftCluster(t, initCount, "raftNode")
+            configuration := raftprevious.Configuration()
+
+            for i in range(initCount):
+                var err: error
+                require.NoError(t, err)
+                configuration.Servers = append(configuration.Servers, raftprevious.Server(
+                    ID=raftprevious.ServerID(cluster.ID(i)),
+                    Address=raftprevious.ServerAddress(cluster.Addr(i)),
+                ))
+            raft0 := cluster.Raft(cluster.ID(0)) as ref raftprevious.Raft
+            boot := raft0.BootstrapCluster(configuration)
+            if boot.Error() fails as err:
+                t.Fatalf("bootstrap err: %v", err)
+            utils.WaitForNewLeader(t, "", cluster)
+            getLeader := cluster.GetLeader()
+            require.NotEmpty(t, getLeader)
+            a, _ := (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+            require.NotEmpty(t, a)
+            future := (getLeader.GetRaft() as ref raftprevious.Raft).Apply(slice[byte]("test"), time.Second)
+            utils.WaitFuture(t, future)
+
+            leader, _ := (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+            require.NotEmpty(t, leader)
+            # Upgrade all the followers
+            leaderIdx := 0
+
+            followers := make(slice[str], 0)
+            for i in range(initCount):
+                if getLeader.GetLocalID() == cluster.ID(i):
+                    leaderIdx = i
+                    continue
+                followers = append(followers, cluster.ID(i))
+
+            for f in followers:
+                require.NotEqual(t, f, getLeader.GetLocalID())
+                # Check Leader haven't changed
+                a, _ := (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+                require.Equal(t, a, leader)
+
+                #Create an upgraded node with the store
+                rUIT := testcluster.InitUIT(t, f"{f}-new")
+                future := (getLeader.GetRaft() as ref raftprevious.Raft).AddVoter(raftprevious.ServerID(rUIT.GetLocalID()), raftprevious.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
+                utils.WaitFuture(t, future)
+
+                #Add the new node to the cluster
+
+                tc.Leave(t, cluster, f)
+
+                #Delete the node from the cluster
+                cluster.AddNode(rUIT)
+                cluster.DeleteNode(f)
+
+            # Wait enough to have the configuration propagated.
+            time.Sleep(time.Second)
+
+            #Apply some logs
+            future = (getLeader.GetRaft() as ref raftprevious.Raft).Apply(slice[byte]("test2"), time.Second)
+            require.NoError(t, future.Error())
+
+            # Check Leader haven't changed as we haven't replaced the leader yet
+            a, _ = (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+            require.Equal(t, a, leader)
+
+            #Remove and shutdown the leader node
+            tc.Leave(t, cluster, getLeader.GetLocalID())
+
+            # Delete the old leader node from the cluster
+
+            oldLeaderID := getLeader.GetLocalID()
+
+            # Wait for a new leader to be elected
+            utils.WaitForNewLeader(t, oldLeaderID, cluster)
+            getLeader = cluster.GetLeader()
+            require.NotEmpty(t, getLeader)
+
+            # Create a new node to replace the deleted one
+            rUIT := testcluster.InitUIT(t, fmt.Sprintf("raftNew-%d", leaderIdx))
+            fa := (getLeader.GetRaft() as ref raft.Raft).AddVoter(raft.ServerID(rUIT.GetLocalID()), raft.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
+            utils.WaitFuture(t, fa)
+
+            # Wait for new leader, (this happens because of not having prevote)
+            utils.WaitForNewLeader(t, "", cluster)
+            newLeader := rUIT.GetLeaderID()
+            require.NotEmpty(t, newLeader)
+            require.NotEqual(t, newLeader, leader)
+
+            cluster.DeleteNode(getLeader.GetLocalID())
+            require.Equal(t, rUIT.NumLogs(), 2)
+        )
+
+# TestRaft_ReplaceUpgrade This test perform a rolling upgrade by removing an old node,
+# and create a new node with the same store until all old nodes are cycled to new nodes.
+# This simulate the advised way of upgrading in Consul.
+func TestRaft_ReplaceUpgrade(t: ref testing.T):
+
+    tcs := [
+        upgradeTestCase(
+            Name="leave before shutdown",
+            Leave=(t, cluster, id) ->
+                fr := (cluster.GetLeader().GetRaft() as ref raftprevious.Raft).RemoveServer(raftprevious.ServerID(id), 0, 0)
+                utils.WaitFuture(t, fr)
+                f := (cluster.Raft(id) as ref raftprevious.Raft).Shutdown()
+                utils.WaitFuture(t, f)
+            ,
+        ),
+        upgradeTestCase(
+            Name="shutdown without leave",
+            Leave=(t, cluster, id) ->
+                f := (cluster.Raft(id) as ref raftprevious.Raft).Shutdown()
+                utils.WaitFuture(t, f)
+            ,
+        ),
+        upgradeTestCase(
+            Name="leader transfer",
+            Leave=(t, cluster, id) ->
+                if cluster.GetLeader().GetLocalID() == id:
+                    transfer := (cluster.Raft(id) as ref raftprevious.Raft).LeadershipTransfer()
+                    utils.WaitFuture(t, transfer)
+                f := (cluster.Raft(id) as ref raftprevious.Raft).Shutdown()
+                utils.WaitFuture(t, f)
+            ,
+        ),
+    ]
+
+    for tc in tcs:
+        t.Run(tc.Name, (t) ->
+            initCount := 3
+            cluster := testcluster.NewPreviousRaftCluster(t, initCount, "raftNode")
+            configuration := raftprevious.Configuration()
+
+            for i in range(initCount):
+                var err: error
+                require.NoError(t, err)
+                configuration.Servers = append(configuration.Servers, raftprevious.Server(
+                    ID=raftprevious.ServerID(cluster.ID(i)),
+                    Address=raftprevious.ServerAddress(cluster.Addr(i)),
+                ))
+            raft0 := cluster.Raft(cluster.ID(0)) as ref raftprevious.Raft
+            boot := raft0.BootstrapCluster(configuration)
+            if boot.Error() fails as err:
+                t.Fatalf("bootstrap err: %v", err)
+            utils.WaitForNewLeader(t, "", cluster)
+            getLeader := cluster.GetLeader()
+            require.NotEmpty(t, getLeader)
+            a, _ := (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+            require.NotEmpty(t, a)
+            future := (getLeader.GetRaft() as ref raftprevious.Raft).Apply(slice[byte]("test"), time.Second)
+            utils.WaitFuture(t, future)
+
+            leader, _ := (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+            require.NotEmpty(t, leader)
+            # Upgrade all the followers
+            for i in range(initCount):
+                if getLeader.GetLocalID() == cluster.ID(i):
+                    continue
+
+                # Check Leader haven't changed
+                a, _ := (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+                require.Equal(t, a, leader)
+
+                #
+                tc.Leave(t, cluster, cluster.ID(i))
+
+                # Keep the store, to be passed to the upgraded node.
+                store := cluster.Store(cluster.ID(i))
+                id := cluster.ID(i)
+
+                #Delete the node from the cluster
+                cluster.DeleteNode(cluster.ID(i))
+
+                #Create an upgraded node with the store
+                rUIT := testcluster.InitUITWithStore(t, id, store as ref raftprevious.InmemStore, (config) ->
+                    pass
+                )
+                future := (getLeader.GetRaft() as ref raftprevious.Raft).AddVoter(raftprevious.ServerID(rUIT.GetLocalID()), raftprevious.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
+                utils.WaitFuture(t, future)
+                #Add the new node to the cluster
+                cluster.AddNode(rUIT)
+
+            # Wait enough to have the configuration propagated.
+            time.Sleep(time.Second)
+
+            #Apply some logs
+            future = (getLeader.GetRaft() as ref raftprevious.Raft).Apply(slice[byte]("test2"), time.Second)
+            require.NoError(t, future.Error())
+
+            # Check Leader haven't changed as we haven't replaced the leader yet
+            a, _ = (getLeader.GetRaft() as ref raftprevious.Raft).LeaderWithID()
+            require.Equal(t, a, leader)
+
+            # keep a reference to the store
+            store := cluster.Store(getLeader.GetLocalID())
+            id := getLeader.GetLocalID()
+
+            #Remove and shutdown the leader node
+            tc.Leave(t, cluster, getLeader.GetLocalID())
+
+            # Delete the old leader node from the cluster
+            cluster.DeleteNode(getLeader.GetLocalID())
+            oldLeaderID := getLeader.GetLocalID()
+
+            # Wait for a new leader to be elected
+            utils.WaitForNewLeader(t, oldLeaderID, cluster)
+            getLeader = cluster.GetLeader()
+            require.NotEmpty(t, getLeader)
+
+            # Create a new node to replace the deleted one
+            rUIT := testcluster.InitUITWithStore(t, id, store as ref raftprevious.InmemStore, (config) ->
+                pass
+            )
+            fa := (getLeader.GetRaft() as ref raft.Raft).AddVoter(raft.ServerID(rUIT.GetLocalID()), raft.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
+            utils.WaitFuture(t, fa)
+
+            # Wait for new leader, (this happens because of not having prevote)
+            utils.WaitForNewLeader(t, "", cluster)
+            newLeader := rUIT.GetLeaderID()
+            require.NotEmpty(t, newLeader)
+
+            require.NotEqual(t, newLeader, leader)
+
+            require.Equal(t, rUIT.NumLogs(), 2)
+        )
