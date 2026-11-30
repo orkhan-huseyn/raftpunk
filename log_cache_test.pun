@@ -1,0 +1,121 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import errors, strings, sync, testing
+
+func TestLogCache(t: ref testing.T):
+    store := NewInmemStore()
+    c, _ := NewLogCache(16, store)
+
+    # Insert into the in-mem store
+    for i in range(32):
+        log := ref Log(Index=uint64(i) + 1)
+        _ = store.StoreLog(log)
+
+    # Check the indexes
+    idx, _ := c.FirstIndex()
+    if idx != 1:
+        t.Fatalf("bad: %d", idx)
+    idx, _ = c.LastIndex()
+    if idx != 32:
+        t.Fatalf("bad: %d", idx)
+
+    # Try get log with a miss
+    var out: Log
+    err := c.GetLog(1, ref out)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+    if out.Index != 1:
+        t.Fatalf("bad: %#v", out)
+
+    # Store logs
+    l1 := ref Log(Index=33)
+    l2 := ref Log(Index=34)
+    err = c.StoreLogs([l1, l2])
+    if err != nil:
+        t.Fatalf("err: %v", err)
+
+    idx, _ = c.LastIndex()
+    if idx != 34:
+        t.Fatalf("bad: %d", idx)
+
+    # Check that it wrote-through
+    err = store.GetLog(33, ref out)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+    err = store.GetLog(34, ref out)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+
+    # Delete in the backend
+    err = store.DeleteRange(33, 34)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+
+    # Should be in the ring buffer
+    err = c.GetLog(33, ref out)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+    err = c.GetLog(34, ref out)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+
+    # Purge the ring buffer
+    err = c.DeleteRange(33, 34)
+    if err != nil:
+        t.Fatalf("err: %v", err)
+
+    # Should not be in the ring buffer
+    err = c.GetLog(33, ref out)
+    if err != ErrLogNotFound:
+        t.Fatalf("err: %v", err)
+    err = c.GetLog(34, ref out)
+    if err != ErrLogNotFound:
+        t.Fatalf("err: %v", err)
+
+struct errorStore(LogStore):
+    mu: sync.Mutex
+    fail: bool
+    failed: int
+    failMax: int
+
+func (e: ref errorStore) StoreLogs(logs: slice[ref Log]) -> error:
+    e.mu.Lock()
+    defer e.mu.Unlock()
+    if e.fail:
+        e.failed += 1
+        if e.failed <= e.failMax:
+            return errors.New("some error")
+        e.fail = false
+    return e.LogStore.StoreLogs(logs)
+
+func (e: ref errorStore) failNext(count: int):
+    e.mu.Lock()
+    e.fail = true
+    e.failMax = count
+    e.mu.Unlock()
+
+func TestLogCacheWithBackendStoreError(t: ref testing.T):
+    var err: error
+    store := NewInmemStore()
+    errStore := ref errorStore(LogStore=store)
+    c, _ := NewLogCache(16, errStore)
+
+    for i in range(4):
+        log := ref Log(Index=uint64(i) + 1)
+        _ = store.StoreLog(log)
+    errStore.failNext(1)
+    log := ref Log(Index=5)
+    err = c.StoreLog(log)
+    if not strings.Contains(err.Error(), "some error"):
+        t.Fatalf("wanted: some error,  got err=%v", err)
+
+    var out: Log
+    for i in range(1, 5):
+        if c.GetLog(uint64(i), ref out) fails as err:
+            t.Fatalf("err: %v", err)
+    out = Log()
+    err = c.GetLog(5, ref out)
+    if err != ErrLogNotFound:
+        t.Fatalf("Should have returned not found, got err=%v out=%+v", err, out)

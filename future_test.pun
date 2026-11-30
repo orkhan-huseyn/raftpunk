@@ -1,0 +1,36 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import errors, testing
+
+func TestDeferFutureSuccess(t: ref testing.T):
+    var f: deferError
+    f.init()
+    f.respond(nil)
+    if f.Error() fails as err:
+        t.Fatalf("unexpected error result; got %#v want nil", err)
+    if f.Error() fails as err:
+        t.Fatalf("unexpected error result; got %#v want nil", err)
+
+func TestDeferFutureError(t: ref testing.T):
+    want := errors.New("x")
+    var f: deferError
+    f.init()
+    f.respond(want)
+    got := f.Error()
+    if got != want:
+        t.Fatalf("unexpected error result; got %#v want %#v", got, want)
+    got = f.Error()
+    if got != want:
+        t.Fatalf("unexpected error result; got %#v want %#v", got, want)
+
+func TestDeferFutureConcurrent(t: ref testing.T):
+    # Food for the race detector.
+    want := errors.New("x")
+    var f: deferError
+    f.init()
+    go f.respond(want)
+    got := f.Error()
+    if got != want:
+        t.Errorf("unexpected error result; got %#v want %#v", got, want)

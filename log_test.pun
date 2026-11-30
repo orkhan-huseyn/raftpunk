@@ -1,0 +1,138 @@
+# Copyright IBM Corp. 2013, 2026
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bytes, fmt, testing, time
+import "github.com/hashicorp/go-metrics" as metrics
+
+struct oldestLogTestCase:
+    Name: str
+    Logs: slice[ref Log]
+    WantIdx: uint64
+    WantErr: bool
+
+func TestOldestLog(t: ref testing.T):
+    cases := [
+        oldestLogTestCase(
+            Name="empty logs",
+            Logs=nil,
+            WantIdx=0,
+            WantErr=true,
+        ),
+        oldestLogTestCase(
+            Name="simple case",
+            Logs=[
+                ref Log(
+                    Index=1234,
+                    Term=1,
+                ),
+                ref Log(
+                    Index=1235,
+                    Term=1,
+                ),
+                ref Log(
+                    Index=1236,
+                    Term=2,
+                ),
+            ],
+            WantIdx=1234,
+            WantErr=false,
+        ),
+    ]
+
+    for tc in cases:
+        tc := tc
+        t.Run(tc.Name, (t) ->
+            s := NewInmemStore()
+            if s.StoreLogs(tc.Logs) fails as err:
+                t.Fatalf("expected store logs not to fail: %s", err)
+
+            got, err := oldestLog(s)
+            switch:
+                case tc.WantErr and err is nil:
+                    t.Fatalf("wanted error got nil")
+                case not tc.WantErr and err != nil:
+                    t.Fatalf("wanted no error got: %s", err)
+
+            if got.Index != tc.WantIdx:
+                t.Fatalf("got index %v, want %v", got.Index, tc.WantIdx)
+        )
+
+func TestEmitsLogStoreMetrics(t: ref testing.T):
+    sink := testSetupMetrics(t)
+
+    start := time.Now()
+
+    s := NewInmemStore()
+    logs := [
+        ref Log(
+            Index=1234,
+            Term=1,
+            AppendedAt=time.Now(),
+        ),
+        ref Log(
+            Index=1235,
+            Term=1,
+        ),
+        ref Log(
+            Index=1236,
+            Term=2,
+        ),
+    ]
+    if s.StoreLogs(logs) fails as err:
+        t.Fatalf("expected store logs not to fail: %s", err)
+
+    stopCh := make(Channel[Empty])
+    defer close(stopCh)
+
+    go emitLogStoreMetrics(s, ["foo"], time.Millisecond, stopCh)
+
+    # Wait for at least one interval
+    time.Sleep(5 * time.Millisecond)
+
+    got := getCurrentGaugeValue(t, sink, "raft.test.foo.oldestLogAge")
+
+    # Assert the age is in a reasonable range.
+    if got > float32(time.Since(start).Milliseconds()):
+        t.Fatalf("max age before test start: %v", got)
+
+    if got < 1:
+        t.Fatalf("max age less than interval: %v", got)
+
+func testSetupMetrics(t: ref testing.T) -> ref metrics.InmemSink:
+    # Record for ages (5 mins) so we can be confident that our assertions won't
+    # fail on silly long test runs due to dropped data.
+    s := metrics.NewInmemSink(10 * time.Second, 300 * time.Second)
+    cfg := metrics.DefaultConfig("raft.test")
+    cfg.EnableHostname = false
+    _, _ = metrics.NewGlobal(cfg, s)
+    return s
+
+func getCurrentGaugeValue(t: ref testing.T, sink: ref metrics.InmemSink, name: str) -> float32:
+    t.Helper()
+
+    data := sink.Data()
+
+    # Loop backward through intervals until there is a non-empty one
+    # Addresses flakiness around recording to one interval but accessing during the next
+    for i in range(len(data) - 1, -1, -1):
+        currentInterval := data[i]
+
+        currentInterval.RLock()
+        gv, ok := currentInterval.Gauges[name]
+        if ok:
+            currentInterval.RUnlock()
+            return gv.Value
+        currentInterval.RUnlock()
+
+    # Debug print all the gauges
+    buf := bytes.NewBuffer(nil)
+    for intv in data:
+        intv.RLock()
+        for name, val in intv.Gauges.items():
+            fmt.Fprintf(buf, "[%v][G] '%s': %0.3f\n", intv.Interval, name, val.Value)
+        intv.RUnlock()
+    t.Log(buf.String())
+
+    t.Fatalf("didn't find gauge %q", name)
+    return 0

@@ -1,0 +1,17 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import testing
+
+func TestDiscardSnapshotStoreImpl(t: ref testing.T):
+    var impl: any = ref DiscardSnapshotStore()
+    _, ok := impl as? SnapshotStore
+    if not ok:
+        t.Fatalf("DiscardSnapshotStore not a SnapshotStore")
+
+func TestDiscardSnapshotSinkImpl(t: ref testing.T):
+    var impl: any = ref DiscardSnapshotSink()
+    _, ok := impl as? SnapshotSink
+    if not ok:
+        t.Fatalf("DiscardSnapshotSink not a SnapshotSink")
