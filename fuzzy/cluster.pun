@@ -1,0 +1,326 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bytes, fmt, io, os, path.filepath, testing, time
+import "github.com/hashicorp/go-hclog" as hclog
+import "github.com/orkhan-huseyn/raftpunk" as raft
+
+struct appliedItem:
+    index: uint64
+    data: slice[byte]
+
+struct cluster:
+    nodes: slice[ref raftNode]
+    removedNodes: slice[ref raftNode]
+    lastApplySuccess: raft.ApplyFuture
+    lastApplyFailure: raft.ApplyFuture
+    applied: slice[appliedItem]
+    log: Logger
+    transports: ref transports
+    hooks: TransportHooks
+
+# Logger is abstract type for debug log messages
+interface Logger:
+    func Log(*v: any)
+    func Logf(s: str, *v: any)
+
+# LoggerAdapter allows a log.Logger to be used with the local Logger interface
+struct LoggerAdapter:
+    log: hclog.Logger
+
+# Log a message to the contained debug log
+func (a: ref LoggerAdapter) Log(*v: any):
+    a.log.Info(fmt.Sprint(*v))
+
+# Logf will record a formatted message to the contained debug log
+func (a: ref LoggerAdapter) Logf(s: str, *v: any):
+    a.log.Info(fmt.Sprintf(s, *v))
+
+func newRaftCluster(t: ref testing.T, logWriter: io.Writer, namePrefix: str, n: uint, transportHooks: TransportHooks) -> ref cluster:
+    res := make(slice[ref raftNode], 0, n)
+    names := make(slice[str], 0, n)
+    for i in range(n):
+        names = append(names, nodeName(namePrefix, i))
+    l := hclog.New(ref hclog.LoggerOptions(
+        Output=logWriter,
+        Level=hclog.DefaultLevel,
+    ))
+    transports := newTransports(l)
+    for i in names:
+
+        r, err := newRaftNode(hclog.New(ref hclog.LoggerOptions(
+            Name=i + ":",
+            Output=logWriter,
+            Level=hclog.DefaultLevel,
+        )), transports, transportHooks, names, i)
+        if err is not nil:
+            t.Fatalf("Unable to create raftNode:%v : %v", i, err)
+        res = append(res, r)
+    return ref cluster(
+        nodes=res,
+        removedNodes=make(slice[ref raftNode], 0, n),
+        applied=make(slice[appliedItem], 0, 1024),
+        log=ref LoggerAdapter(log=l),
+        transports=transports,
+        hooks=transportHooks,
+    )
+
+func (c: ref cluster) CreateAndAddNode(t: ref testing.T, logWriter: io.Writer, namePrefix: str, nodeNum: uint) -> error:
+    name := nodeName(namePrefix, nodeNum)
+    rn, err := newRaftNode(hclog.New(ref hclog.LoggerOptions(
+        Name=name + ":",
+        Output=logWriter,
+        Level=hclog.DefaultLevel,
+    )), c.transports, c.hooks, nil, name)
+    if err is not nil:
+        t.Fatalf("Unable to create raftNode:%v : %v", name, err)
+    c.nodes = append(c.nodes, rn)
+    f := c.Leader(time.Minute).raft.AddVoter(raft.ServerID(name), raft.ServerAddress(name), 0, 0)
+    return f.Error()
+
+func nodeName(prefix: str, num: uint) -> str:
+    return fmt.Sprintf("%v_%d", prefix, num)
+
+func (c: ref cluster) RemoveNode(t: ref testing.T, name: str) -> ref raftNode:
+    nc := make(slice[ref raftNode], 0, len(c.nodes))
+    var nodeToRemove: ref raftNode
+    for rn in c.nodes:
+        if rn.name == name:
+            nodeToRemove = rn
+        else:
+            nc = append(nc, rn)
+    if nodeToRemove is nil:
+        t.Fatalf("Unable to find node with name '%v' in cluster", name)
+    c.log.Logf("Removing node %v from cluster", name)
+    c.Leader(time.Minute).raft.RemovePeer(raft.ServerAddress(name)).Error()
+    c.nodes = nc
+    c.removedNodes = append(c.removedNodes, nodeToRemove)
+    return nodeToRemove
+
+# Leader returns the node that is currently the Leader, if there is no
+# leader this function blocks until a leader is elected (or a timeout occurs)
+func (c: ref cluster) Leader(timeout: time.Duration) -> ref raftNode:
+    start := time.Now()
+    while true:
+        for n in c.nodes:
+            if n.raft.State() == raft.Leader:
+                return n
+        if time.Now().Sub(start) > timeout:
+            return nil
+        time.Sleep(time.Millisecond)
+    return nil
+
+# containsNode returns true if the slice 'nodes' contains 'n'
+func containsNode(nodes: slice[ref raftNode], n: ref raftNode) -> bool:
+    for rn in nodes:
+        if rn == n:
+            return true
+    return false
+
+# LeaderPlus returns the leader + n additional nodes from the cluster
+# the leader is always the first node in the returned slice.
+func (c: ref cluster) LeaderPlus(n: int) -> slice[ref raftNode]:
+    r := make(slice[ref raftNode], 0, n + 1)
+    ldr := c.Leader(time.Second)
+    if ldr is not nil:
+        r = append(r, ldr)
+    if len(r) >= n:
+        return r
+    for node in c.nodes:
+        if not containsNode(r, node):
+            r = append(r, node)
+            if len(r) >= n:
+                return r
+    return r
+
+func (c: ref cluster) Stop(t: ref testing.T, maxWait: time.Duration):
+    c.WaitTilUptoDate(t, maxWait)
+    for n in c.nodes:
+        n.raft.Shutdown()
+
+# WaitTilUptoDate blocks until all nodes in the cluster have gotten their
+# committedIndex upto the Index from the last successful call to Apply
+func (c: ref cluster) WaitTilUptoDate(t: ref testing.T, maxWait: time.Duration):
+    idx := c.lastApplySuccess.Index()
+    start := time.Now()
+    while true:
+        allAtIdx := true
+        for i in range(len(c.nodes)):
+            nodeAppliedIdx := c.nodes[i].raft.AppliedIndex()
+            if nodeAppliedIdx < idx:
+                allAtIdx = false
+                break
+            elif nodeAppliedIdx > idx:
+                allAtIdx = false
+                idx = nodeAppliedIdx
+                break
+        if allAtIdx:
+            t.Logf("All nodes have appliedIndex=%d", idx)
+            return
+        if time.Now().Sub(start) > maxWait:
+            t.Fatalf("Gave up waiting for all nodes to reach raft Index %d, [currently at %v]", idx, c.appliedIndexes())
+        time.Sleep(time.Millisecond * 10)
+
+func (c: ref cluster) appliedIndexes() -> dict[str, uint64]:
+    r := make(dict[str, uint64], len(c.nodes))
+    for n in c.nodes:
+        r[n.name] = n.raft.AppliedIndex()
+    return r
+
+func (c: ref cluster) generateNApplies(s: ref applySource, n: uint) -> slice[slice[byte]]:
+    data := make(slice[slice[byte]], n)
+    for i in range(n):
+        data[i] = s.nextEntry()
+    return data
+
+func (c: ref cluster) leadershipTransfer(leaderTimeout: time.Duration) -> raft.Future:
+    ldr := c.Leader(leaderTimeout)
+    return ldr.raft.LeadershipTransfer()
+
+struct applyFutureWithData:
+    future: raft.ApplyFuture
+    data: slice[byte]
+
+func (c: ref cluster) sendNApplies(leaderTimeout: time.Duration, data: slice[slice[byte]]) -> slice[applyFutureWithData]:
+    f := slice[applyFutureWithData]()
+
+    ldr := c.Leader(leaderTimeout)
+    if ldr is not nil:
+        for d in data:
+            f = append(f, applyFutureWithData(future=ldr.raft.Apply(d, time.Second), data=d))
+    return f
+
+func (c: ref cluster) checkApplyFutures(futures: slice[applyFutureWithData]) -> uint64:
+    success := uint64(0)
+    for a in futures:
+        err := a.future.Error()
+        if err is nil:
+            success += 1
+            c.lastApplySuccess = a.future
+            c.applied = append(c.applied, appliedItem(index=a.future.Index(), data=a.data))
+        else:
+            c.lastApplyFailure = a.future
+    return success
+
+func (c: ref cluster) ApplyN(t: ref testing.T, leaderTimeout: time.Duration, s: ref applySource, n: uint) -> uint64:
+    data := c.generateNApplies(s, n)
+    futures := c.sendNApplies(leaderTimeout, data)
+    return c.checkApplyFutures(futures)
+
+func (c: ref cluster) VerifyFSM(t: ref testing.T):
+    exp := c.nodes[0].fsm
+    expName := c.nodes[0].name
+    for i, n in enumerate(c.nodes):
+        if i > 0:
+            if exp.lastIndex != n.fsm.lastIndex:
+                t.Errorf("Node %v FSM lastIndex is %d, but Node %v FSM lastIndex is %d", n.name, n.fsm.lastIndex, expName, exp.lastIndex)
+            if exp.lastTerm != n.fsm.lastTerm:
+                t.Errorf("Node %v FSM lastTerm is %d, but Node %v FSM lastTerm is %d", n.name, n.fsm.lastTerm, expName, exp.lastTerm)
+            if not bytes.Equal(exp.lastHash, n.fsm.lastHash):
+                t.Errorf("Node %v FSM lastHash is %v, but Node %v FSM lastHash is %v", n.name, n.fsm.lastHash, expName, exp.lastHash)
+        t.Logf("node %v final FSM hash is %v", n.name, n.fsm.lastHash)
+    if t.Failed():
+        c.RecordState(t)
+
+func (c: ref cluster) RecordState(t: ref testing.T):
+    td, _ := os.MkdirTemp(os.Getenv("TEST_FAIL_DIR"), "failure")
+    sd, _ := resolveDirectory("data", false)
+    copyDir(td, sd)
+    dump := func(n: ref raftNode):
+        nt := filepath.Join(td, n.name)
+        os.Mkdir(nt, 0o777)
+        n.fsm.WriteTo(filepath.Join(nt, "fsm.txt"))
+        n.transport.DumpLog(nt)
+    for n in c.nodes:
+        dump(n)
+    for n in c.removedNodes:
+        dump(n)
+    fmt.Printf("State of failing cluster captured in %v", td)
+
+func copyDir(target, src: str):
+    filepath.Walk(src, func(path: str, info: os.FileInfo, err: error) -> error:
+        relPath := path[len(src):]
+        if info.IsDir():
+            return os.MkdirAll(filepath.Join(target, relPath), 0o777)
+        return copyFile(filepath.Join(target, relPath), path)
+    )
+
+func copyFile(target, src: str) -> error:
+    r := os.Open(src)?
+    defer r.Close()
+    w := os.Create(target)?
+    defer w.Close()
+    _, err := io.Copy(w, r)
+    return err
+
+func (c: ref cluster) VerifyLog(t: ref testing.T, applyCount: uint64):
+    fi, _ := c.nodes[0].store.FirstIndex()
+    li, _ := c.nodes[0].store.LastIndex()
+    name := c.nodes[0].name
+    for n in c.nodes:
+        nfi, err := n.store.FirstIndex()
+        if err is not nil:
+            t.Errorf("Failed to get FirstIndex of log for node %v: %v", n.name, err)
+            continue
+        if nfi != fi:
+            t.Errorf("Node %v has FirstIndex of %d but node %v has %d", n.name, nfi, name, fi)
+        nli, err := n.store.LastIndex()
+        if err is not nil:
+            t.Errorf("Failed to get LastIndex of log for node %v: %v", n.name, err)
+            continue
+        if nli != li:
+            t.Errorf("Node %v has LastIndex of %d, but node %v has %d", n.name, nli, name, li)
+        if nli - nfi < applyCount:
+            t.Errorf("Node %v Log contains %d entries, but should contain at least %d", n.name, nli - nfi, applyCount)
+            continue
+        var term: uint64
+        i := fi
+        while i <= li:
+            var nEntry: raft.Log
+            var n0Entry: raft.Log
+            if c.nodes[0].store.GetLog(i, ref n0Entry) fails as err:
+                t.Errorf("Failed to log entry %d on node %v: %v", i, name, err)
+                i += 1
+                continue
+            if n.store.GetLog(i, ref nEntry) fails as err:
+                t.Errorf("Failed to log entry at log Index %d on node %v: %v", i, n.name, err)
+                i += 1
+                continue
+            if i != nEntry.Index:
+                t.Errorf("Asked for Log Index %d from Store on node %v, but got index %d instead", i, n.name, nEntry.Index)
+            if i == fi:
+                term = nEntry.Term
+            else:
+                if nEntry.Term < term:
+                    t.Errorf("Node %v, Prior Log Entry was for term %d, but this log entry is for term %d, terms shouldn't go backwards", n.name, term, nEntry.Term)
+            term = nEntry.Term
+            assertLogEntryEqual(t, n.name, ref n0Entry, ref nEntry)
+            i += 1
+        # the above checks the logs between the nodes, also check that the log
+        # contains the items that Apply returned success for.
+        var entry: raft.Log
+        for ai in c.applied:
+            err := n.store.GetLog(ai.index, ref entry)
+            if err is not nil:
+                t.Errorf("Failed to fetch logIndex %d on node %v: %v", ai.index, n.name, err)
+            if not bytes.Equal(ai.data, entry.Data):
+                t.Errorf("Client applied %v at index %d, but log for node %v contains %d", ai.data, ai.index, n.name, entry.Data)
+
+# assertLogEntryEqual compares the 2 raft Log entries and reports any differences to the supplied testing.T instance
+# it return true if the 2 entries are equal, false otherwise.
+func assertLogEntryEqual(t: ref testing.T, node: str, exp: ref raft.Log, act: ref raft.Log) -> bool:
+    res := true
+    if exp.Term != act.Term:
+        t.Errorf("Log Entry at Index %d for node %v has mismatched terms %d/%d", exp.Index, node, exp.Term, act.Term)
+        res = false
+    if exp.Index != act.Index:
+        t.Errorf("Node %v, Log Entry should be Index %d,but is %d", node, exp.Index, act.Index)
+        res = false
+    if exp.Type != act.Type:
+        t.Errorf("Node %v, Log Entry at Index %d should have type %v but is %v", node, exp.Index, exp.Type, act.Type)
+        res = false
+    if not bytes.Equal(exp.Data, act.Data):
+        t.Errorf("Node %v, Log Entry at Index %d should have data %v, but has %v", node, exp.Index, exp.Data, act.Data)
+        res = false
+    return res
