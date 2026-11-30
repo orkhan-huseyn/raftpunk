@@ -8,6 +8,8 @@ raftpunk [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-bri
 > Likewise the benchmark helpers package is `bench` (upstream: `raftbench`).
 > The `fuzzy` tests use raftpunk's `InmemStore` where upstream uses `raft-boltdb`, which is
 > built against hashicorp/raft's types.
+> They also decode pre-vote requests in their test transport, which upstream misses: without
+> that, no leader is elected and every fuzz test fails, upstream included.
 > Ported from upstream commit `dd4346d`. Licensed under MPL-2.0, as the original.
 
 raft is a [Go](http://www.golang.org) library that manages a replicated

@@ -115,6 +115,7 @@ func (t *transport) sendRPC(target string, req interface{}, resp interface{}) er
 	var reqVote raft.RequestVoteRequest
 	var timeoutNow raft.TimeoutNowRequest
 	var appEnt raft.AppendEntriesRequest
+	var preVote raft.RequestPreVoteRequest
 	dec := codec.NewDecoderBytes(buff.Bytes(), &codecHandle)
 	switch req.(type) {
 	case *raft.TimeoutNowRequest:
@@ -132,6 +133,13 @@ func (t *transport) sendRPC(target string, req interface{}, resp interface{}) er
 			return err
 		}
 		rpc.Command = &appEnt
+	case *raft.RequestPreVoteRequest:
+		// raftpunk: upstream does not decode pre-vote requests here, so they
+		// reach the node without a command and no leader is ever elected.
+		if err := dec.Decode(&preVote); err != nil {
+			return err
+		}
+		rpc.Command = &preVote
 	default:
 		t.log.Warn("unexpected request type", "type", hclog.Fmt("%T", req), "request", req)
 	}
