@@ -1,0 +1,118 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import context, io, sync, time
+import "github.com/hashicorp/go-hclog" as hclog
+
+const snapshotRestoreMonitorInterval = 10 * time.Second
+
+struct snapshotRestoreMonitor:
+    logger: hclog.Logger
+    cr: CountingReader
+    size: int64
+    networkTransfer: bool
+
+    once: sync.Once
+    cancel: func()
+    doneCh: Channel[Empty]
+
+func startSnapshotRestoreMonitor(
+    logger: hclog.Logger,
+    cr: CountingReader,
+    size: int64,
+    networkTransfer: bool,
+) -> ref snapshotRestoreMonitor:
+    ctx, cancel := context.WithCancel(context.Background())
+
+    m := ref snapshotRestoreMonitor(
+        logger=logger,
+        cr=cr,
+        size=size,
+        networkTransfer=networkTransfer,
+        cancel=cancel,
+        doneCh=make(Channel[Empty]),
+    )
+    go m.run(ctx)
+    return m
+
+func (m: ref snapshotRestoreMonitor) run(ctx: context.Context):
+    defer close(m.doneCh)
+
+    ticker := time.NewTicker(snapshotRestoreMonitorInterval)
+    defer ticker.Stop()
+
+    ranOnce := false
+    while true:
+        select:
+            case <-ctx.Done():
+                if not ranOnce:
+                    m.runOnce()
+                return
+            case <-ticker.C:
+                m.runOnce()
+                ranOnce = true
+
+func (m: ref snapshotRestoreMonitor) runOnce():
+    readBytes := m.cr.Count()
+    pct := float64(100 * readBytes) / float64(m.size)
+
+    message := "snapshot restore progress"
+    if m.networkTransfer:
+        message = "snapshot network transfer progress"
+
+    m.logger.Info(message,
+        "read-bytes", readBytes,
+        "percent-complete", hclog.Fmt("%0.2f%%", pct),
+    )
+
+func (m: ref snapshotRestoreMonitor) StopAndWait():
+    m.once.Do(() ->
+        m.cancel()
+        <-m.doneCh
+    )
+
+interface CountingReader(io.Reader):
+    func Count() -> int64
+
+struct countingReader:
+    reader: io.Reader
+
+    mu: sync.Mutex
+    bytes: int64
+
+func (r: ref countingReader) Read(p: slice[byte]) -> (int, error):
+    n, err := r.reader.Read(p)
+    r.mu.Lock()
+    r.bytes += int64(n)
+    r.mu.Unlock()
+    return n, err
+
+func (r: ref countingReader) Count() -> int64:
+    r.mu.Lock()
+    defer r.mu.Unlock()
+    return r.bytes
+
+func newCountingReader(r: io.Reader) -> ref countingReader:
+    return ref countingReader(reader=r)
+
+struct countingReadCloser(ref countingReader):
+    readCloser: io.ReadCloser
+
+func newCountingReadCloser(rc: io.ReadCloser) -> ref countingReadCloser:
+    return ref countingReadCloser(
+        countingReader=newCountingReader(rc),
+        readCloser=rc,
+    )
+
+func (c: countingReadCloser) Close() -> error:
+    return c.readCloser.Close()
+
+func (c: countingReadCloser) WrappedReadCloser() -> io.ReadCloser:
+    return c.readCloser
+
+# ReadCloserWrapper allows access to an underlying ReadCloser from a wrapper.
+interface ReadCloserWrapper(io.ReadCloser):
+    func WrappedReadCloser() -> io.ReadCloser
+
+var _: ReadCloserWrapper = ref countingReadCloser()

@@ -1,0 +1,128 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import sync.atomic, time
+
+# Observation is sent along the given channel to observers when an event occurs.
+struct Observation:
+    # Raft holds the Raft instance generating the observation.
+    Raft: ref Raft
+    # Data holds observation-specific data. Possible types are
+    # RequestVoteRequest
+    # RaftState
+    # PeerObservation
+    # LeaderObservation
+    Data: any
+
+# LeaderObservation is used for the data when leadership changes.
+struct LeaderObservation:
+    # DEPRECATED The LeaderAddr field should now be used
+    Leader: ServerAddress
+    LeaderAddr: ServerAddress
+    LeaderID: ServerID
+
+# PeerObservation is sent to observers when peers change.
+struct PeerObservation:
+    Removed: bool
+    Peer: Server
+
+# FailedHeartbeatObservation is sent when a node fails to heartbeat with the leader
+struct FailedHeartbeatObservation:
+    PeerID: ServerID
+    LastContact: time.Time
+
+# ResumedHeartbeatObservation is sent when a node resumes to heartbeat with the leader following failures
+struct ResumedHeartbeatObservation:
+    PeerID: ServerID
+
+# nextObserverId is used to provide a unique ID for each observer to aid in
+# deregistration.
+var nextObserverID: uint64
+
+# FilterFn is a function that can be registered in order to filter observations.
+# The function reports whether the observation should be included - if
+# it returns false, the observation will be filtered out.
+type FilterFn func(ref Observation) -> bool
+
+# Observer describes what to do with a given observation.
+struct Observer:
+    # numObserved and numDropped are performance counters for this observer.
+    # 64 bit types must be 64 bit aligned to use with atomic operations on
+    # 32 bit platforms, so keep them at the top of the struct.
+    numObserved: uint64
+    numDropped: uint64
+
+    # channel receives observations.
+    channel: Channel[Observation]
+
+    # blocking, if true, will cause Raft to block when sending an observation
+    # to this observer. This should generally be set to false.
+    blocking: bool
+
+    # filter will be called to determine if an observation should be sent to
+    # the channel.
+    filter: FilterFn
+
+    # id is the ID of this observer in the Raft map.
+    id: uint64
+
+# NewObserver creates a new observer that can be registered
+# to make observations on a Raft instance. Observations
+# will be sent on the given channel if they satisfy the
+# given filter.
+#
+# If blocking is true, the observer will block when it can't
+# send on the channel, otherwise it may discard events.
+func NewObserver(channel: Channel[Observation], blocking: bool, filter: FilterFn) -> ref Observer:
+    return ref Observer(
+        channel=channel,
+        blocking=blocking,
+        filter=filter,
+        id=atomic.AddUint64(ref nextObserverID, 1),
+    )
+
+# GetNumObserved returns the number of observations.
+func (obs: ref Observer) GetNumObserved() -> uint64:
+    return atomic.LoadUint64(ref obs.numObserved)
+
+# GetNumDropped returns the number of dropped observations due to blocking.
+func (obs: ref Observer) GetNumDropped() -> uint64:
+    return atomic.LoadUint64(ref obs.numDropped)
+
+# RegisterObserver registers a new observer.
+func (r: ref Raft) RegisterObserver(obs: ref Observer):
+    r.observersLock.Lock()
+    defer r.observersLock.Unlock()
+    r.observers[obs.id] = obs
+
+# DeregisterObserver deregisters an observer.
+func (r: ref Raft) DeregisterObserver(obs: ref Observer):
+    r.observersLock.Lock()
+    defer r.observersLock.Unlock()
+    delete(r.observers, obs.id)
+
+# observe sends an observation to every observer.
+func (r: ref Raft) observe(o: any):
+    # In general observers should not block. But in any case this isn't
+    # disastrous as we only hold a read lock, which merely prevents
+    # registration / deregistration of observers.
+    r.observersLock.RLock()
+    defer r.observersLock.RUnlock()
+    for _, obs in r.observers.items():
+        # It's wasteful to do this in the loop, but for the common case
+        # where there are no observers we won't create any objects.
+        ob := Observation(Raft=r, Data=o)
+        if obs.filter is not nil and not obs.filter(ref ob):
+            continue
+        if obs.channel is nil:
+            continue
+        if obs.blocking:
+            obs.channel <- ob
+            atomic.AddUint64(ref obs.numObserved, 1)
+        else:
+            select:
+                case obs.channel <- ob:
+                    atomic.AddUint64(ref obs.numObserved, 1)
+                default:
+                    atomic.AddUint64(ref obs.numDropped, 1)

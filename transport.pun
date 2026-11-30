@@ -1,0 +1,123 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import io, time
+
+# RPCResponse captures both a response and a potential error.
+struct RPCResponse:
+    Response: any
+    Error: error
+
+# RPC has a command, and provides a response mechanism.
+struct RPC:
+    Command: any
+    Reader: io.Reader # Set only for InstallSnapshot
+    RespChan: SendChannel[RPCResponse]
+
+# Respond is used to respond with a response, error or both
+func (r: ref RPC) Respond(resp: any, err: error):
+    r.RespChan <- RPCResponse(resp, err)
+
+# Transport provides an interface for network transports
+# to allow Raft to communicate with other nodes.
+interface Transport:
+    # Consumer returns a channel that can be used to
+    # consume and respond to RPC requests.
+    func Consumer() -> ReceiveChannel[RPC]
+
+    # LocalAddr is used to return our local address to distinguish from our peers.
+    func LocalAddr() -> ServerAddress
+
+    # AppendEntriesPipeline returns an interface that can be used to pipeline
+    # AppendEntries requests.
+    func AppendEntriesPipeline(id: ServerID, target: ServerAddress) -> (AppendPipeline, error)
+
+    # AppendEntries sends the appropriate RPC to the target node.
+    func AppendEntries(id: ServerID, target: ServerAddress, args: ref AppendEntriesRequest, resp: ref AppendEntriesResponse) -> error
+
+    # RequestVote sends the appropriate RPC to the target node.
+    func RequestVote(id: ServerID, target: ServerAddress, args: ref RequestVoteRequest, resp: ref RequestVoteResponse) -> error
+
+    # InstallSnapshot is used to push a snapshot down to a follower. The data is read from
+    # the ReadCloser and streamed to the client.
+    func InstallSnapshot(id: ServerID, target: ServerAddress, args: ref InstallSnapshotRequest, resp: ref InstallSnapshotResponse, data: io.Reader) -> error
+
+    # EncodePeer is used to serialize a peer's address.
+    func EncodePeer(id: ServerID, addr: ServerAddress) -> slice[byte]
+
+    # DecodePeer is used to deserialize a peer's address.
+    func DecodePeer(buf: slice[byte]) -> ServerAddress
+
+    # SetHeartbeatHandler is used to setup a heartbeat handler
+    # as a fast-pass. This is to avoid head-of-line blocking from
+    # disk IO. If a Transport does not support this, it can simply
+    # ignore the call, and push the heartbeat onto the Consumer channel.
+    func SetHeartbeatHandler(cb: func(RPC))
+
+    # TimeoutNow is used to start a leadership transfer to the target node.
+    func TimeoutNow(id: ServerID, target: ServerAddress, args: ref TimeoutNowRequest, resp: ref TimeoutNowResponse) -> error
+
+# WithPreVote is an interface that a transport may provide which
+# allows a transport to support a PreVote request.
+#
+# It is defined separately from Transport as unfortunately it wasn't in the
+# original interface specification.
+interface WithPreVote:
+    # RequestPreVote sends the appropriate RPC to the target node.
+    func RequestPreVote(id: ServerID, target: ServerAddress, args: ref RequestPreVoteRequest, resp: ref RequestPreVoteResponse) -> error
+
+# WithClose is an interface that a transport may provide which
+# allows a transport to be shut down cleanly when a Raft instance
+# shuts down.
+#
+# It is defined separately from Transport as unfortunately it wasn't in the
+# original interface specification.
+interface WithClose:
+    # Close permanently closes a transport, stopping
+    # any associated goroutines and freeing other resources.
+    func Close() -> error
+
+# LoopbackTransport is an interface that provides a loopback transport suitable for testing
+# e.g. InmemTransport. It's there so we don't have to rewrite tests.
+# It embeds the transport, peer management, a close routine and prevote.
+interface LoopbackTransport(Transport, WithPeers, WithClose, WithPreVote):
+    pass
+
+# WithPeers is an interface that a transport may provide which allows for connection and
+# disconnection. Unless the transport is a loopback transport, the transport specified to
+# "Connect" is likely to be nil.
+interface WithPeers:
+    func Connect(peer: ServerAddress, t: Transport) # Connect a peer
+    func Disconnect(peer: ServerAddress) # Disconnect a given peer
+    func DisconnectAll() # Disconnect all peers, possibly to reconnect them later
+
+# AppendPipeline is used for pipelining AppendEntries requests. It is used
+# to increase the replication throughput by masking latency and better
+# utilizing bandwidth.
+interface AppendPipeline:
+    # AppendEntries is used to add another request to the pipeline.
+    # The send may block which is an effective form of back-pressure.
+    func AppendEntries(args: ref AppendEntriesRequest, resp: ref AppendEntriesResponse) -> (AppendFuture, error)
+
+    # Consumer returns a channel that can be used to consume
+    # response futures when they are ready.
+    func Consumer() -> ReceiveChannel[AppendFuture]
+
+    # Close closes the pipeline and cancels all inflight RPCs
+    func Close() -> error
+
+# AppendFuture is used to return information about a pipelined AppendEntries request.
+interface AppendFuture(Future):
+    # Start returns the time that the append request was started.
+    # It is always OK to call this method.
+    func Start() -> time.Time
+
+    # Request holds the parameters of the AppendEntries call.
+    # It is always OK to call this method.
+    func Request() -> ref AppendEntriesRequest
+
+    # Response holds the results of the AppendEntries call.
+    # This method must only be called after the Error
+    # method returns, and will only be valid on success.
+    func Response() -> ref AppendEntriesResponse
