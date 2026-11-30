@@ -1,0 +1,766 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bufio, context, errors, fmt, io, net, os, sync, time
+import "github.com/hashicorp/go-hclog" as hclog
+import "github.com/hashicorp/go-metrics" as metrics
+import "github.com/hashicorp/go-msgpack/v2/codec" as codec
+
+const rpcAppendEntries: uint8 = 0
+const rpcRequestVote: uint8 = 1
+const rpcInstallSnapshot: uint8 = 2
+const rpcTimeoutNow: uint8 = 3
+const rpcRequestPreVote: uint8 = 4
+
+# DefaultTimeoutScale is the default TimeoutScale in a NetworkTransport.
+const DefaultTimeoutScale = 256 * 1024 # 256KB
+
+# DefaultMaxRPCsInFlight is the default value used for pipelining configuration
+# if a zero value is passed. See https://github.com/hashicorp/raft/pull/541
+# for rationale. Note, if this is changed we should update the doc comments
+# below for NetworkTransportConfig.MaxRPCsInFlight.
+const DefaultMaxRPCsInFlight = 2
+
+# connReceiveBufferSize is the size of the buffer we will use for reading RPC requests into
+# on followers
+const connReceiveBufferSize = 256 * 1024 # 256KB
+
+# connSendBufferSize is the size of the buffer we will use for sending RPC request data from
+# the leader to followers.
+const connSendBufferSize = 256 * 1024 # 256KB
+
+# minInFlightForPipelining is a property of our current pipelining
+# implementation and must not be changed unless we change the invariants of
+# that implementation. Roughly speaking even with a zero-length in-flight
+# buffer we still allow 2 requests to be in-flight before we block because we
+# only block after sending and the receiving go-routine always unblocks the
+# chan right after first send. This is a constant just to provide context
+# rather than a magic number in a few places we have to check invariants to
+# avoid panics etc.
+const minInFlightForPipelining = 2
+
+# ErrTransportShutdown is returned when operations on a transport are
+# invoked after it's been terminated.
+var ErrTransportShutdown = errors.New("transport shutdown")
+
+# ErrPipelineShutdown is returned when the pipeline is closed.
+var ErrPipelineShutdown = errors.New("append pipeline closed")
+
+# NetworkTransport provides a network based transport that can be
+# used to communicate with Raft on remote machines. It requires
+# an underlying stream layer to provide a stream abstraction, which can
+# be simple TCP, TLS, etc.
+#
+# This transport is very simple and lightweight. Each RPC request is
+# framed by sending a byte that indicates the message type, followed
+# by the MsgPack encoded request.
+#
+# The response is an error string followed by the response object,
+# both are encoded using MsgPack.
+#
+# InstallSnapshot is special, in that after the RPC request we stream
+# the entire state. That socket is not re-used as the connection state
+# is not known if there is an error.
+struct NetworkTransport:
+    connPool: dict[ServerAddress, slice[ref netConn]]
+    connPoolLock: sync.Mutex
+
+    consumeCh: Channel[RPC]
+
+    heartbeatFn: func(RPC)
+    heartbeatFnLock: sync.Mutex
+
+    logger: hclog.Logger
+
+    maxPool: int
+    maxInFlight: int
+
+    serverAddressLock: sync.RWMutex
+    serverAddressProvider: ServerAddressProvider
+
+    shutdown: bool
+    shutdownCh: Channel[Empty]
+    shutdownLock: sync.Mutex
+
+    stream: StreamLayer
+
+    # streamCtx is used to cancel existing connection handlers.
+    streamCtx: context.Context
+    streamCancel: context.CancelFunc
+    streamCtxLock: sync.RWMutex
+
+    timeout: time.Duration
+    TimeoutScale: int
+
+    msgpackUseNewTimeFormat: bool
+
+# NetworkTransportConfig encapsulates configuration for the network transport layer.
+struct NetworkTransportConfig:
+    # ServerAddressProvider is used to override the target address when establishing a connection to invoke an RPC
+    ServerAddressProvider: ServerAddressProvider
+
+    Logger: hclog.Logger
+
+    # Dialer
+    Stream: StreamLayer
+
+    # MaxPool controls how many connections we will pool
+    MaxPool: int
+
+    # MaxRPCsInFlight controls the pipelining "optimization" when replicating
+    # entries to followers.
+    #
+    # Setting this to 1 explicitly disables pipelining since no overlapping of
+    # request processing is allowed. If set to 1 the pipelining code path is
+    # skipped entirely and every request is entirely synchronous.
+    #
+    # If zero is set (or left as default), DefaultMaxRPCsInFlight is used which
+    # is currently 2. A value of 2 overlaps the preparation and sending of the
+    # next request while waiting for the previous response, but avoids additional
+    # queuing.
+    #
+    # Historically this was internally fixed at (effectively) 130 however
+    # performance testing has shown that in practice the pipelining optimization
+    # combines badly with batching and actually has a very large negative impact
+    # on commit latency when throughput is high, whilst having very little
+    # benefit on latency or throughput in any other case! See
+    # [#541](https://github.com/hashicorp/raft/pull/541) for more analysis of the
+    # performance impacts.
+    #
+    # Increasing this beyond 2 is likely to be beneficial only in very
+    # high-latency network conditions. HashiCorp doesn't recommend using our own
+    # products this way.
+    #
+    # To maintain the behavior from before version 1.4.1 exactly, set this to
+    # 130. The old internal constant was 128 but was used directly as a channel
+    # buffer size. Since we send before blocking on the channel and unblock the
+    # channel as soon as the receiver is done with the earliest outstanding
+    # request, even an unbuffered channel (buffer=0) allows one request to be
+    # sent while waiting for the previous one (i.e. 2 inflight). so the old
+    # buffer actually allowed 130 RPCs to be inflight at once.
+    MaxRPCsInFlight: int
+
+    # Timeout is used to apply I/O deadlines. For InstallSnapshot, we multiply
+    # the timeout by (SnapshotSize / TimeoutScale).
+    Timeout: time.Duration
+
+    # MsgpackUseNewTimeFormat when set to true, force the underlying msgpack
+    # codec to use the new format of time.Time when encoding (used in
+    # go-msgpack v1.1.5 by default). Decoding is not affected, as all
+    # go-msgpack v2.1.0+ decoders know how to decode both formats.
+    MsgpackUseNewTimeFormat: bool
+
+# ServerAddressProvider is a target address to which we invoke an RPC when establishing a connection
+interface ServerAddressProvider:
+    func ServerAddr(id: ServerID) -> (ServerAddress, error)
+
+# StreamLayer is used with the NetworkTransport to provide
+# the low level stream abstraction.
+interface StreamLayer(net.Listener):
+    # Dial is used to create a new outgoing connection
+    func Dial(address: ServerAddress, timeout: time.Duration) -> (net.Conn, error)
+
+struct netConn:
+    target: ServerAddress
+    conn: net.Conn
+    w: ref bufio.Writer
+    dec: ref codec.Decoder
+    enc: ref codec.Encoder
+
+func (n: ref netConn) Release() -> error:
+    return n.conn.Close()
+
+struct netPipeline:
+    conn: ref netConn
+    trans: ref NetworkTransport
+
+    doneCh: Channel[AppendFuture]
+    inprogressCh: Channel[ref appendFuture]
+
+    shutdown: bool
+    shutdownCh: Channel[Empty]
+    shutdownLock: sync.Mutex
+
+# NewNetworkTransportWithConfig creates a new network transport with the given config struct
+func NewNetworkTransportWithConfig(
+    config: ref NetworkTransportConfig,
+) -> ref NetworkTransport:
+    if config.Logger is nil:
+        config.Logger = hclog.New(ref hclog.LoggerOptions(
+            Name="raft-net",
+            Output=hclog.DefaultOutput,
+            Level=hclog.DefaultLevel,
+        ))
+    maxInFlight := config.MaxRPCsInFlight
+    if maxInFlight == 0:
+        # Default zero value
+        maxInFlight = DefaultMaxRPCsInFlight
+    trans := ref NetworkTransport(
+        connPool=make(dict[ServerAddress, slice[ref netConn]]),
+        consumeCh=make(Channel[RPC]),
+        logger=config.Logger,
+        maxPool=config.MaxPool,
+        maxInFlight=maxInFlight,
+        shutdownCh=make(Channel[Empty]),
+        stream=config.Stream,
+        timeout=config.Timeout,
+        TimeoutScale=DefaultTimeoutScale,
+        serverAddressProvider=config.ServerAddressProvider,
+        msgpackUseNewTimeFormat=config.MsgpackUseNewTimeFormat,
+    )
+
+    # Create the connection context and then start our listener.
+    trans.setupStreamContext()
+    go trans.listen()
+
+    return trans
+
+# NewNetworkTransport creates a new network transport with the given dialer
+# and listener. The maxPool controls how many connections we will pool. The
+# timeout is used to apply I/O deadlines. For InstallSnapshot, we multiply
+# the timeout by (SnapshotSize / TimeoutScale).
+func NewNetworkTransport(
+    stream: StreamLayer,
+    maxPool: int,
+    timeout: time.Duration,
+    logOutput: io.Writer,
+) -> ref NetworkTransport:
+    if logOutput is nil:
+        logOutput = os.Stderr
+    logger := hclog.New(ref hclog.LoggerOptions(
+        Name="raft-net",
+        Output=logOutput,
+        Level=hclog.DefaultLevel,
+    ))
+    config := ref NetworkTransportConfig(Stream=stream, MaxPool=maxPool, Timeout=timeout, Logger=logger)
+    return NewNetworkTransportWithConfig(config)
+
+# NewNetworkTransportWithLogger creates a new network transport with the given logger, dialer
+# and listener. The maxPool controls how many connections we will pool. The
+# timeout is used to apply I/O deadlines. For InstallSnapshot, we multiply
+# the timeout by (SnapshotSize / TimeoutScale).
+func NewNetworkTransportWithLogger(
+    stream: StreamLayer,
+    maxPool: int,
+    timeout: time.Duration,
+    logger: hclog.Logger,
+) -> ref NetworkTransport:
+    config := ref NetworkTransportConfig(Stream=stream, MaxPool=maxPool, Timeout=timeout, Logger=logger)
+    return NewNetworkTransportWithConfig(config)
+
+# setupStreamContext is used to create a new stream context. This should be
+# called with the stream lock held.
+func (n: ref NetworkTransport) setupStreamContext():
+    ctx, cancel := context.WithCancel(context.Background())
+    n.streamCtx = ctx
+    n.streamCancel = cancel
+
+# getStreamContext is used retrieve the current stream context.
+func (n: ref NetworkTransport) getStreamContext() -> context.Context:
+    n.streamCtxLock.RLock()
+    defer n.streamCtxLock.RUnlock()
+    return n.streamCtx
+
+# SetHeartbeatHandler is used to set up a heartbeat handler
+# as a fast-pass. This is to avoid head-of-line blocking from
+# disk IO.
+func (n: ref NetworkTransport) SetHeartbeatHandler(cb: func(RPC)):
+    n.heartbeatFnLock.Lock()
+    defer n.heartbeatFnLock.Unlock()
+    n.heartbeatFn = cb
+
+# CloseStreams closes the current streams.
+func (n: ref NetworkTransport) CloseStreams():
+    n.connPoolLock.Lock()
+    defer n.connPoolLock.Unlock()
+
+    # Close all the connections in the connection pool and then remove their
+    # entry.
+    for k, e in n.connPool.items():
+        for conn in e:
+            _ = conn.Release()
+
+        delete(n.connPool, k)
+
+    # Cancel the existing connections and create a new context. Both these
+    # operations must always be done with the lock held otherwise we can create
+    # connection handlers that are holding a context that will never be
+    # cancelable.
+    n.streamCtxLock.Lock()
+    n.streamCancel()
+    n.setupStreamContext()
+    n.streamCtxLock.Unlock()
+
+# Close is used to stop the network transport.
+func (n: ref NetworkTransport) Close() -> error:
+    n.shutdownLock.Lock()
+    defer n.shutdownLock.Unlock()
+
+    if not n.shutdown:
+        close(n.shutdownCh)
+        _ = n.stream.Close()
+        n.shutdown = true
+    return nil
+
+# Consumer implements the Transport interface.
+func (n: ref NetworkTransport) Consumer() -> ReceiveChannel[RPC]:
+    return n.consumeCh
+
+# LocalAddr implements the Transport interface.
+func (n: ref NetworkTransport) LocalAddr() -> ServerAddress:
+    return ServerAddress(n.stream.Addr().String())
+
+# IsShutdown is used to check if the transport is shutdown.
+func (n: ref NetworkTransport) IsShutdown() -> bool:
+    select:
+        case <-n.shutdownCh:
+            return true
+        default:
+            return false
+
+# getExistingConn is used to grab a pooled connection.
+func (n: ref NetworkTransport) getPooledConn(target: ServerAddress) -> ref netConn:
+    n.connPoolLock.Lock()
+    defer n.connPoolLock.Unlock()
+
+    conns, ok := n.connPool[target]
+    if not ok or len(conns) == 0:
+        return nil
+
+    var conn: ref netConn
+    num := len(conns)
+    conn, conns[num - 1] = conns[num - 1], nil
+    n.connPool[target] = conns[:num - 1]
+    return conn
+
+# getConnFromAddressProvider returns a connection from the server address provider if available, or defaults to a connection using the target server address
+func (n: ref NetworkTransport) getConnFromAddressProvider(id: ServerID, target: ServerAddress) -> (ref netConn, error):
+    address := n.getProviderAddressOrFallback(id, target)
+    return n.getConn(address)
+
+func (n: ref NetworkTransport) getProviderAddressOrFallback(id: ServerID, target: ServerAddress) -> ServerAddress:
+    n.serverAddressLock.RLock()
+    defer n.serverAddressLock.RUnlock()
+    if n.serverAddressProvider is not nil:
+        serverAddressOverride, err := n.serverAddressProvider.ServerAddr(id)
+        if err != nil:
+            n.logger.Warn("unable to get address for server, using fallback address", "id", id, "fallback", target, "error", err)
+        else:
+            return serverAddressOverride
+    return target
+
+# getConn is used to get a connection from the pool.
+func (n: ref NetworkTransport) getConn(target: ServerAddress) -> (ref netConn, error):
+    # Check for a pooled conn
+    pooled := n.getPooledConn(target)
+    if pooled is not nil:
+        return pooled, nil
+
+    # Dial a new connection
+    conn := n.stream.Dial(target, n.timeout)?
+
+    # Wrap the conn
+    nc := ref netConn(
+        target=target,
+        conn=conn,
+        dec=codec.NewDecoder(bufio.NewReader(conn), ref codec.MsgpackHandle()),
+        w=bufio.NewWriterSize(conn, connSendBufferSize),
+    )
+
+    mp := ref codec.MsgpackHandle()
+    mp.TimeNotBuiltin = not n.msgpackUseNewTimeFormat
+    nc.enc = codec.NewEncoder(nc.w, mp)
+
+    # Done
+    return nc, nil
+
+# returnConn returns a connection back to the pool.
+func (n: ref NetworkTransport) returnConn(conn: ref netConn):
+    n.connPoolLock.Lock()
+    defer n.connPoolLock.Unlock()
+
+    key := conn.target
+    conns := n.connPool[key]
+
+    if not n.IsShutdown() and len(conns) < n.maxPool:
+        n.connPool[key] = append(conns, conn)
+    else:
+        _ = conn.Release()
+
+# AppendEntriesPipeline returns an interface that can be used to pipeline
+# AppendEntries requests.
+func (n: ref NetworkTransport) AppendEntriesPipeline(id: ServerID, target: ServerAddress) -> (AppendPipeline, error):
+    if n.maxInFlight < minInFlightForPipelining:
+        # Pipelining is disabled since no more than one request can be outstanding
+        # at once. Skip the whole code path and use synchronous requests.
+        return nil, ErrPipelineReplicationNotSupported
+
+    # Get a connection
+    conn := n.getConnFromAddressProvider(id, target)?
+
+    # Create the pipeline
+    return newNetPipeline(n, conn, n.maxInFlight), nil
+
+# AppendEntries implements the Transport interface.
+func (n: ref NetworkTransport) AppendEntries(id: ServerID, target: ServerAddress, args: ref AppendEntriesRequest, resp: ref AppendEntriesResponse) -> error:
+    return n.genericRPC(id, target, rpcAppendEntries, args, resp)
+
+# RequestVote implements the Transport interface.
+func (n: ref NetworkTransport) RequestVote(id: ServerID, target: ServerAddress, args: ref RequestVoteRequest, resp: ref RequestVoteResponse) -> error:
+    return n.genericRPC(id, target, rpcRequestVote, args, resp)
+
+# RequestPreVote implements the Transport interface.
+func (n: ref NetworkTransport) RequestPreVote(id: ServerID, target: ServerAddress, args: ref RequestPreVoteRequest, resp: ref RequestPreVoteResponse) -> error:
+    return n.genericRPC(id, target, rpcRequestPreVote, args, resp)
+
+# genericRPC handles a simple request/response RPC.
+func (n: ref NetworkTransport) genericRPC(id: ServerID, target: ServerAddress, rpcType: uint8, args: any, resp: any) -> error:
+    # Get a conn
+    conn := n.getConnFromAddressProvider(id, target)?
+
+    # Set a deadline
+    if n.timeout > 0:
+        _ = conn.conn.SetDeadline(time.Now().Add(n.timeout))
+
+    # Send the RPC
+    sendRPC(conn, rpcType, args)?
+
+    # Decode the response
+    canReturn, err := decodeResponse(conn, resp)
+    if canReturn:
+        n.returnConn(conn)
+    return err
+
+# InstallSnapshot implements the Transport interface.
+func (n: ref NetworkTransport) InstallSnapshot(id: ServerID, target: ServerAddress, args: ref InstallSnapshotRequest, resp: ref InstallSnapshotResponse, data: io.Reader) -> error:
+    # Get a conn, always close for InstallSnapshot
+    conn := n.getConnFromAddressProvider(id, target)?
+    defer func():
+        _ = conn.Release()
+
+    # Set a deadline, scaled by request size
+    if n.timeout > 0:
+        timeout := n.timeout * time.Duration(args.Size / int64(n.TimeoutScale))
+        if timeout < n.timeout:
+            timeout = n.timeout
+        _ = conn.conn.SetDeadline(time.Now().Add(timeout))
+
+    # Send the RPC
+    sendRPC(conn, rpcInstallSnapshot, args)?
+
+    # Stream the state
+    io.Copy(conn.w, data)?
+
+    # Flush
+    conn.w.Flush()?
+
+    # Decode the response, do not return conn
+    _, err := decodeResponse(conn, resp)
+    return err
+
+# EncodePeer implements the Transport interface.
+func (n: ref NetworkTransport) EncodePeer(id: ServerID, p: ServerAddress) -> slice[byte]:
+    address := n.getProviderAddressOrFallback(id, p)
+    return slice[byte](address)
+
+# DecodePeer implements the Transport interface.
+func (n: ref NetworkTransport) DecodePeer(buf: slice[byte]) -> ServerAddress:
+    return ServerAddress(buf)
+
+# TimeoutNow implements the Transport interface.
+func (n: ref NetworkTransport) TimeoutNow(id: ServerID, target: ServerAddress, args: ref TimeoutNowRequest, resp: ref TimeoutNowResponse) -> error:
+    return n.genericRPC(id, target, rpcTimeoutNow, args, resp)
+
+# listen is used to handling incoming connections.
+func (n: ref NetworkTransport) listen():
+    const baseDelay = 5 * time.Millisecond
+    const maxDelay = 1 * time.Second
+
+    var loopDelay: time.Duration
+    while true:
+        # Accept incoming connections
+        conn, err := n.stream.Accept()
+        if err != nil:
+            if loopDelay == 0:
+                loopDelay = baseDelay
+            else:
+                loopDelay *= 2
+
+            if loopDelay > maxDelay:
+                loopDelay = maxDelay
+
+            if not n.IsShutdown():
+                n.logger.Error("failed to accept connection", "error", err)
+
+            select:
+                case <-n.shutdownCh:
+                    return
+                case <-time.After(loopDelay):
+                    continue
+        # No error, reset loop delay
+        loopDelay = 0
+
+        n.logger.Debug("accepted connection", "local-address", n.LocalAddr(), "remote-address", conn.RemoteAddr().String())
+
+        # Handle the connection in dedicated routine
+        go n.handleConn(n.getStreamContext(), conn)
+
+# handleConn is used to handle an inbound connection for its lifespan. The
+# handler will exit when the passed context is cancelled or the connection is
+# closed.
+func (n: ref NetworkTransport) handleConn(connCtx: context.Context, conn: net.Conn):
+    defer func():
+        _ = conn.Close()
+    r := bufio.NewReaderSize(conn, connReceiveBufferSize)
+    w := bufio.NewWriter(conn)
+    dec := codec.NewDecoder(r, ref codec.MsgpackHandle())
+
+    mp := ref codec.MsgpackHandle()
+    mp.TimeNotBuiltin = not n.msgpackUseNewTimeFormat
+    enc := codec.NewEncoder(w, mp)
+
+    while true:
+        select:
+            case <-connCtx.Done():
+                n.logger.Debug("stream layer is closed")
+                return
+            default:
+                pass
+
+        if n.handleCommand(r, dec, enc) fails as err:
+            if err != io.EOF:
+                n.logger.Error("failed to decode incoming command", "error", err)
+            return
+        if w.Flush() fails as err:
+            n.logger.Error("failed to flush response", "error", err)
+            return
+
+# handleCommand is used to decode and dispatch a single command.
+func (n: ref NetworkTransport) handleCommand(r: ref bufio.Reader, dec: ref codec.Decoder, enc: ref codec.Encoder) -> error:
+    getTypeStart := time.Now()
+
+    # Get the rpc type
+    rpcType := r.ReadByte()?
+
+    # measuring the time to get the first byte separately because the heartbeat conn will hang out here
+    # for a good while waiting for a heartbeat whereas the append entries/rpc conn should not.
+    metrics.MeasureSince(["raft", "net", "getRPCType"], getTypeStart)
+    decodeStart := time.Now()
+
+    # Create the RPC object
+    respCh := make(Channel[RPCResponse], 1)
+    rpc := RPC(
+        RespChan=respCh,
+    )
+
+    # Decode the command
+    isHeartbeat := false
+    var labels: slice[metrics.Label]
+    switch rpcType:
+        case rpcAppendEntries:
+            var req: AppendEntriesRequest
+            dec.Decode(ref req)?
+            rpc.Command = ref req
+
+            leaderAddr := req.Addr
+            if len(leaderAddr) == 0:
+                leaderAddr = req.Leader
+
+            # Check if this is a heartbeat
+            if (req.Term != 0 and leaderAddr is not nil and
+                    req.PrevLogEntry == 0 and req.PrevLogTerm == 0 and
+                    len(req.Entries) == 0 and req.LeaderCommitIndex == 0):
+                isHeartbeat = true
+
+            if isHeartbeat:
+                labels = [metrics.Label(Name="rpcType", Value="Heartbeat")]
+            else:
+                labels = [metrics.Label(Name="rpcType", Value="AppendEntries")]
+        case rpcRequestVote:
+            var req: RequestVoteRequest
+            dec.Decode(ref req)?
+            rpc.Command = ref req
+            labels = [metrics.Label(Name="rpcType", Value="RequestVote")]
+        case rpcRequestPreVote:
+            var req: RequestPreVoteRequest
+            dec.Decode(ref req)?
+            rpc.Command = ref req
+            labels = [metrics.Label(Name="rpcType", Value="RequestPreVote")]
+        case rpcInstallSnapshot:
+            var req: InstallSnapshotRequest
+            dec.Decode(ref req)?
+            rpc.Command = ref req
+            rpc.Reader = io.LimitReader(r, req.Size)
+            labels = [metrics.Label(Name="rpcType", Value="InstallSnapshot")]
+        case rpcTimeoutNow:
+            var req: TimeoutNowRequest
+            dec.Decode(ref req)?
+            rpc.Command = ref req
+            labels = [metrics.Label(Name="rpcType", Value="TimeoutNow")]
+        default:
+            return e"unknown rpc type {rpcType:d}"
+
+    metrics.MeasureSinceWithLabels(["raft", "net", "rpcDecode"], decodeStart, labels)
+
+    processStart := time.Now()
+
+    # Check for heartbeat fast-path
+    if isHeartbeat:
+        n.heartbeatFnLock.Lock()
+        fn := n.heartbeatFn
+        n.heartbeatFnLock.Unlock()
+        if fn is not nil:
+            fn(rpc)
+            goto RESP
+
+    # Dispatch the RPC
+    select:
+        case n.consumeCh <- rpc:
+            pass
+        case <-n.shutdownCh:
+            return ErrTransportShutdown
+
+    # Wait for response
+    RESP:
+    # we will differentiate the heartbeat fast path from normal RPCs with labels
+    metrics.MeasureSinceWithLabels(["raft", "net", "rpcEnqueue"], processStart, labels)
+    respWaitStart := time.Now()
+    select:
+        case resp := <-respCh:
+            defer metrics.MeasureSinceWithLabels(["raft", "net", "rpcRespond"], respWaitStart, labels)
+            # Send the error first
+            respErr := ""
+            if resp.Error != nil:
+                respErr = resp.Error.Error()
+            enc.Encode(respErr)?
+
+            # Send the response
+            enc.Encode(resp.Response)?
+        case <-n.shutdownCh:
+            return ErrTransportShutdown
+    return nil
+
+# decodeResponse is used to decode an RPC response and reports whether
+# the connection can be reused.
+func decodeResponse(conn: ref netConn, resp: any) -> (bool, error):
+    # Decode the error if any
+    var rpcError: str
+    if conn.dec.Decode(ref rpcError) fails as err:
+        _ = conn.Release()
+        return false, err
+
+    # Decode the response
+    if conn.dec.Decode(resp) fails as err:
+        _ = conn.Release()
+        return false, err
+
+    # Format an error if any
+    if rpcError != "":
+        return true, errors.New(rpcError)
+    return true, nil
+
+# sendRPC is used to encode and send the RPC.
+func sendRPC(conn: ref netConn, rpcType: uint8, args: any) -> error:
+    # Write the request type
+    if conn.w.WriteByte(rpcType) fails as err:
+        _ = conn.Release()
+        return err
+
+    # Send the request
+    if conn.enc.Encode(args) fails as err:
+        _ = conn.Release()
+        return err
+
+    # Flush
+    if conn.w.Flush() fails as err:
+        _ = conn.Release()
+        return err
+    return nil
+
+# newNetPipeline is used to construct a netPipeline from a given transport and
+# connection. It is a bug to ever call this with maxInFlight less than 2
+# (minInFlightForPipelining) and will cause a panic.
+func newNetPipeline(trans: ref NetworkTransport, conn: ref netConn, maxInFlight: int) -> ref netPipeline:
+    if maxInFlight < minInFlightForPipelining:
+        # Shouldn't happen (tm) since we validate this in the one call site and
+        # skip pipelining if it's lower.
+        panic("pipelining makes no sense if maxInFlight < 2")
+    n := ref netPipeline(
+        conn=conn,
+        trans=trans,
+        # The buffer size is 2 less than the configured max because we send before
+        # waiting on the channel and the decode routine unblocks the channel as
+        # soon as it's waiting on the first request. So a zero-buffered channel
+        # still allows 1 request to be sent even while decode is still waiting for
+        # a response from the previous one. i.e. two are inflight at the same time.
+        inprogressCh=make(Channel[ref appendFuture], maxInFlight - 2),
+        doneCh=make(Channel[AppendFuture], maxInFlight - 2),
+        shutdownCh=make(Channel[Empty]),
+    )
+    go n.decodeResponses()
+    return n
+
+# decodeResponses is a long running routine that decodes the responses
+# sent on the connection.
+func (n: ref netPipeline) decodeResponses():
+    timeout := n.trans.timeout
+    while true:
+        select:
+            case future := <-n.inprogressCh:
+                if timeout > 0:
+                    _ = n.conn.conn.SetReadDeadline(time.Now().Add(timeout))
+
+                _, err := decodeResponse(n.conn, future.resp)
+                future.respond(err)
+                select:
+                    case n.doneCh <- future:
+                        pass
+                    case <-n.shutdownCh:
+                        return
+            case <-n.shutdownCh:
+                return
+
+# AppendEntries is used to pipeline a new append entries request.
+func (n: ref netPipeline) AppendEntries(args: ref AppendEntriesRequest, resp: ref AppendEntriesResponse) -> (AppendFuture, error):
+    # Create a new future
+    future := ref appendFuture(
+        start=time.Now(),
+        args=args,
+        resp=resp,
+    )
+    future.init()
+
+    # Add a send timeout
+    timeout := n.trans.timeout
+    if timeout > 0:
+        _ = n.conn.conn.SetWriteDeadline(time.Now().Add(timeout))
+
+    # Send the RPC
+    sendRPC(n.conn, rpcAppendEntries, future.args)?
+
+    # Hand-off for decoding, this can also cause back-pressure
+    # to prevent too many inflight requests
+    select:
+        case n.inprogressCh <- future:
+            return future, nil
+        case <-n.shutdownCh:
+            return nil, ErrPipelineShutdown
+
+# Consumer returns a channel that can be used to consume complete futures.
+func (n: ref netPipeline) Consumer() -> ReceiveChannel[AppendFuture]:
+    return n.doneCh
+
+# Close is used to shut down the pipeline connection.
+func (n: ref netPipeline) Close() -> error:
+    n.shutdownLock.Lock()
+    defer n.shutdownLock.Unlock()
+    if n.shutdown:
+        return nil
+
+    # Release the connection
+    _ = n.conn.Release()
+
+    n.shutdown = true
+    close(n.shutdownCh)
+    return nil
