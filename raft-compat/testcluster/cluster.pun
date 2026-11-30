@@ -1,0 +1,272 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import fmt, testing, time
+import "github.com/orkhan-huseyn/raftpunk" as raft
+import "github.com/hashicorp/raft" as raftprevious
+import "github.com/stretchr/testify/require" as require
+
+struct RaftUIT:
+    raft: ref raft.Raft
+    trans: ref raft.NetworkTransport
+    Config: ref raft.Config
+    Store: ref raft.InmemStore
+    Snap: ref raft.InmemSnapshotStore
+    id: raft.ServerID
+    fsm: ref raft.MockFSM
+
+func (r: RaftUIT) NumLogs() -> int:
+    return len(r.fsm.Logs())
+
+func (r: RaftUIT) GetLocalAddr() -> str:
+    return str(r.trans.LocalAddr())
+
+func (r: RaftUIT) GetRaft() -> any:
+    return r.raft
+
+func (r: RaftUIT) GetStore() -> any:
+    return r.Store
+
+func (r: RaftUIT) GetLocalID() -> str:
+    return str(r.id)
+
+func (r: RaftUIT) GetLeaderID() -> str:
+    _, id := r.raft.LeaderWithID()
+    return str(id)
+
+func (r: ref RaftCluster) ID(i: int) -> str:
+    return r.rafts[i].GetLocalID()
+
+func (r: ref RaftCluster) Addr(i: int) -> str:
+    return r.rafts[i].GetLocalAddr()
+
+func (r: ref RaftCluster) Raft(id: str) -> any:
+    i := r.GetIndex(id)
+    return r.rafts[i].GetRaft()
+
+func (r: ref RaftCluster) Store(id: str) -> any:
+    i := r.GetIndex(id)
+    return r.rafts[i].GetStore()
+
+struct RaftLatest:
+    raft: ref raftprevious.Raft
+    trans: ref raftprevious.NetworkTransport
+    Config: ref raftprevious.Config
+    Store: ref raftprevious.InmemStore
+    Snap: ref raftprevious.InmemSnapshotStore
+    id: raftprevious.ServerID
+    fsm: ref raftprevious.MockFSM
+
+func (r: RaftLatest) NumLogs() -> int:
+    return len(r.fsm.Logs())
+
+func (r: RaftLatest) GetLocalAddr() -> str:
+    return str(r.trans.LocalAddr())
+
+func (r: RaftLatest) GetRaft() -> any:
+    return r.raft
+
+func (r: RaftLatest) GetStore() -> any:
+    return r.Store
+
+func (r: RaftLatest) GetLocalID() -> str:
+    return str(r.id)
+
+func (r: RaftLatest) GetLeaderID() -> str:
+    _, id := r.raft.LeaderWithID()
+    return str(id)
+
+interface RaftNode:
+    func GetLocalID() -> str
+    func GetLocalAddr() -> str
+    func GetLeaderID() -> str
+    func GetRaft() -> any
+    func GetStore() -> any
+    func NumLogs() -> int
+
+struct RaftCluster:
+    rafts: slice[RaftNode]
+
+func NewRaftCluster(t: ref testing.T, f: func(ref testing.T, str) -> RaftNode, count: int, name: str) -> RaftCluster:
+    rc := RaftCluster()
+    rc.rafts = make(slice[RaftNode], count)
+    for i in range(count):
+        rc.rafts[i] = f(t, f"{name}-{i:d}")
+    return rc
+
+func NewPreviousRaftCluster(t: ref testing.T, count: int, name: str) -> RaftCluster:
+    return NewRaftCluster(t, InitPrevious, count, name)
+
+func NewUITRaftCluster(t: ref testing.T, count: int, name: str) -> RaftCluster:
+    return NewRaftCluster(t, InitUIT, count, name)
+
+func (r: ref RaftCluster) GetLeader() -> RaftNode:
+    for n in r.rafts:
+        if n.GetLocalID() == n.GetLeaderID():
+            return n
+    return nil
+
+func (r: ref RaftCluster) Len() -> int:
+    return len(r.rafts)
+
+func (r: ref RaftCluster) AddNode(node: RaftNode):
+    r.rafts = append(slice[RaftNode]([node]), *r.rafts)
+
+func (r: ref RaftCluster) DeleteNode(id: str):
+    i := r.GetIndex(id)
+    r.rafts = append(r.rafts[:i], *r.rafts[i + 1:])
+
+func (r: ref RaftCluster) GetIndex(id: str) -> int:
+    i := 0
+    for r in r.rafts:
+        if r.GetLocalID() == id:
+            return i
+        i += 1
+    return -1
+
+func InitUIT(t: ref testing.T, id: str) -> RaftNode:
+    return InitUITWithStore(t, id, nil, (config) ->
+        pass
+    )
+
+func InitUITWithStore(t: ref testing.T, id: str, store: ref raftprevious.InmemStore, cfgMod: func(ref raft.Config)) -> RaftNode:
+    node := RaftUIT()
+    node.Config = raft.DefaultConfig()
+    cfgMod(node.Config)
+    node.Config.HeartbeatTimeout = 50 * time.Millisecond
+    node.Config.ElectionTimeout = 50 * time.Millisecond
+    node.Config.LeaderLeaseTimeout = 50 * time.Millisecond
+    node.Config.CommitTimeout = 5 * time.Millisecond
+    node.id = raft.ServerID(id)
+    node.Config.LocalID = node.id
+    if store is not nil:
+        node.Store = convertInMemStoreToUIT(store)
+    else:
+        node.Store = raft.NewInmemStore()
+
+    node.Snap = raft.NewInmemSnapshotStore()
+    node.fsm = ref raft.MockFSM()
+    var err: error
+    node.trans, err = raft.NewTCPTransport("localhost:0", nil, 2, time.Second, nil)
+    require.NoError(t, err)
+    node.raft, err = raft.NewRaft(node.Config, node.fsm, node.Store,
+        node.Store, node.Snap, node.trans)
+    require.NoError(t, err)
+    return node
+
+func InitPrevious(t: ref testing.T, id: str) -> RaftNode:
+    return InitPreviousWithStore(t, id, nil, (config) ->
+        pass
+    )
+
+func InitPreviousWithStore(t: ref testing.T, id: str, store: ref raft.InmemStore, f: func(ref raftprevious.Config)) -> RaftNode:
+    node := RaftLatest()
+    node.Config = raftprevious.DefaultConfig()
+    node.Config.HeartbeatTimeout = 50 * time.Millisecond
+    node.Config.ElectionTimeout = 50 * time.Millisecond
+    node.Config.LeaderLeaseTimeout = 50 * time.Millisecond
+    node.Config.CommitTimeout = 5 * time.Millisecond
+    node.id = raftprevious.ServerID(id)
+    node.Config.LocalID = node.id
+    f(node.Config)
+
+    if store is not nil:
+        node.Store = convertInMemStoreToPrevious(store)
+    else:
+        node.Store = raftprevious.NewInmemStore()
+    node.Snap = raftprevious.NewInmemSnapshotStore()
+    node.fsm = ref raftprevious.MockFSM()
+    var err: error
+    node.trans, err = raftprevious.NewTCPTransport("localhost:0", nil, 2, time.Second, nil)
+    require.NoError(t, err)
+    node.raft, err = raftprevious.NewRaft(node.Config, node.fsm, node.Store,
+        node.Store, node.Snap, node.trans)
+    require.NoError(t, err)
+    return node
+
+func convertLogToUIT(ll: ref raftprevious.Log) -> ref raft.Log:
+    l := ref raft.Log()
+    l.Index = ll.Index
+    l.AppendedAt = ll.AppendedAt
+    l.Type = raft.LogType(ll.Type)
+    l.Term = ll.Term
+    l.Data = ll.Data
+    l.Extensions = ll.Extensions
+    return l
+
+func convertLogToPrevious(ll: ref raft.Log) -> ref raftprevious.Log:
+    l := ref raftprevious.Log()
+    l.Index = ll.Index
+    l.AppendedAt = ll.AppendedAt
+    l.Type = raftprevious.LogType(ll.Type)
+    l.Term = ll.Term
+    l.Data = ll.Data
+    l.Extensions = ll.Extensions
+    return l
+
+var keyCurrentTerm = slice[byte]("CurrentTerm")
+var keyLastVoteTerm = slice[byte]("LastVoteTerm")
+var keyLastVoteCand = slice[byte]("LastVoteCand")
+
+func convertInMemStoreToPrevious(s: ref raft.InmemStore) -> ref raftprevious.InmemStore:
+    ss := raftprevious.NewInmemStore()
+    fi, _ := s.FirstIndex()
+    li, _ := s.LastIndex()
+    i := fi
+    while i <= li:
+        log := ref raft.Log()
+        s.GetLog(i, log)
+        ss.StoreLog(convertLogToPrevious(log))
+        i += 1
+
+    get, _ := ss.Get(keyCurrentTerm)
+    ss.Set(keyCurrentTerm, get)
+
+    get, _ = ss.Get(keyLastVoteTerm)
+    ss.Set(keyLastVoteTerm, get)
+
+    get, _ = ss.Get(keyLastVoteCand)
+    ss.Set(keyLastVoteCand, get)
+
+    get64, _ := ss.GetUint64(keyCurrentTerm)
+    ss.SetUint64(keyCurrentTerm, get64)
+
+    get64, _ = ss.GetUint64(keyLastVoteTerm)
+    ss.SetUint64(keyLastVoteTerm, get64)
+
+    get64, _ = ss.GetUint64(keyLastVoteCand)
+    ss.SetUint64(keyLastVoteCand, get64)
+
+    return ss
+
+func convertInMemStoreToUIT(s: ref raftprevious.InmemStore) -> ref raft.InmemStore:
+    ss := raft.NewInmemStore()
+    fi, _ := s.FirstIndex()
+    li, _ := s.LastIndex()
+    i := fi
+    while i <= li:
+        log := ref raftprevious.Log()
+        s.GetLog(i, log)
+        ss.StoreLog(convertLogToUIT(log))
+        i += 1
+
+    get, _ := ss.Get(keyCurrentTerm)
+    ss.Set(keyCurrentTerm, get)
+
+    get, _ = ss.Get(keyLastVoteTerm)
+    ss.Set(keyLastVoteTerm, get)
+
+    get, _ = ss.Get(keyLastVoteCand)
+    ss.Set(keyLastVoteCand, get)
+
+    get64, _ := ss.GetUint64(keyCurrentTerm)
+    ss.SetUint64(keyCurrentTerm, get64)
+
+    get64, _ = ss.GetUint64(keyLastVoteTerm)
+    ss.SetUint64(keyLastVoteTerm, get64)
+
+    get64, _ = ss.GetUint64(keyLastVoteCand)
+    ss.SetUint64(keyLastVoteCand, get64)
+
+    return ss

@@ -1,0 +1,43 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import fmt, testing, time
+import "github.com/orkhan-huseyn/raftpunk" as raft
+import "github.com/hashicorp/raft" as raftprevious
+import "github.com/orkhan-huseyn/raftpunk/raft-compat/testcluster" as testcluster
+import "github.com/stretchr/testify/require" as require
+
+func WaitForNewLeader(t: ref testing.T, oldLeader: str, c: testcluster.RaftCluster):
+
+    leader := func() -> str:
+        for i in range(c.Len()):
+            switch type(c.Raft(c.ID(i))) as r:
+                case ref raft.Raft:
+                    if r.State() == raft.Leader:
+                        return c.ID(i)
+                case ref raftprevious.Raft:
+                    if r.State() == raftprevious.Leader:
+                        return c.ID(i)
+        return ""
+    after := time.After(5 * time.Second)
+    ticker := time.NewTicker(100 * time.Millisecond)
+    while true:
+        select:
+            case <-after:
+                t.Fatalf("timedout")
+            case <-ticker.C:
+                id := leader()
+                if id != "":
+                    if id != oldLeader or oldLeader == "":
+                        return
+
+interface future:
+    func Error() -> error
+
+func WaitFuture(t: ref testing.T, f: future):
+    timer := time.AfterFunc(1000 * time.Millisecond, () ->
+        panic(fmt.Errorf("timeout waiting for future %v", f))
+    )
+    defer timer.Stop()
+    require.NoError(t, f.Error())
