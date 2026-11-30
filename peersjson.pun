@@ -1,0 +1,76 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bytes, encoding.json, os
+
+# ReadPeersJSON consumes a legacy peers.json file in the format of the old JSON
+# peer store and creates a new-style configuration structure. This can be used
+# to migrate this data or perform manual recovery when running protocol versions
+# that can interoperate with older, unversioned Raft servers. This should not be
+# used once server IDs are in use, because the old peers.json file didn't have
+# support for these, nor non-voter suffrage types.
+func ReadPeersJSON(path: str) -> (Configuration, error):
+    # Read in the file.
+    buf := os.ReadFile(path)?
+
+    # Parse it as JSON.
+    var peers: slice[str]
+    dec := json.NewDecoder(bytes.NewReader(buf))
+    dec.Decode(ref peers)?
+
+    # Map it into the new-style configuration structure. We can only specify
+    # voter roles here, and the ID has to be the same as the address.
+    var configuration: Configuration
+    for peer in peers:
+        server := Server(
+            Suffrage=Voter,
+            ID=ServerID(peer),
+            Address=ServerAddress(peer),
+        )
+        configuration.Servers = append(configuration.Servers, server)
+
+    # We should only ingest valid configurations.
+    checkConfiguration(configuration)?
+    return configuration, nil
+
+# configEntry is used when decoding a new-style peers.json.
+struct configEntry:
+    # ID is the ID of the server (a UUID, usually).
+    ID: ServerID @tag(json="id")
+
+    # Address is the host:port of the server.
+    Address: ServerAddress @tag(json="address")
+
+    # NonVoter controls the suffrage. We choose this sense so people
+    # can leave this out and get a Voter by default.
+    NonVoter: bool @tag(json="non_voter")
+
+# ReadConfigJSON reads a new-style peers.json and returns a configuration
+# structure. This can be used to perform manual recovery when running protocol
+# versions that use server IDs.
+func ReadConfigJSON(path: str) -> (Configuration, error):
+    # Read in the file.
+    buf := os.ReadFile(path)?
+
+    # Parse it as JSON.
+    var peers: slice[configEntry]
+    dec := json.NewDecoder(bytes.NewReader(buf))
+    dec.Decode(ref peers)?
+
+    # Map it into the new-style configuration structure.
+    var configuration: Configuration
+    for peer in peers:
+        suffrage := Voter
+        if peer.NonVoter:
+            suffrage = Nonvoter
+        server := Server(
+            Suffrage=suffrage,
+            ID=peer.ID,
+            Address=peer.Address,
+        )
+        configuration.Servers = append(configuration.Servers, server)
+
+    # We should only ingest valid configurations.
+    checkConfiguration(configuration)?
+    return configuration, nil
