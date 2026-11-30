@@ -10,6 +10,8 @@ raftpunk [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-bri
 > built against hashicorp/raft's types.
 > They also decode pre-vote requests in their test transport, which upstream misses: without
 > that, no leader is elected and every fuzz test fails, upstream included.
+> The `raft-compat` tests run raftpunk next to hashicorp/raft v1.6.0, taken as a module
+> dependency instead of upstream's git submodule.
 > Ported from upstream commit `dd4346d`. Licensed under MPL-2.0, as the original.
 
 raft is a [Go](http://www.golang.org) library that manages a replicated
