@@ -1,0 +1,66 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import fmt, time
+import "github.com/hashicorp/go-hclog" as hclog
+import "github.com/orkhan-huseyn/raftpunk" as raft
+
+struct raftNode:
+    transport: ref transport
+    store: ref raft.InmemStore
+    raft: ref raft.Raft
+    log: hclog.Logger
+    fsm: ref fuzzyFSM
+    name: str
+    dir: str
+
+func newRaftNode(logger: hclog.Logger, tc: ref transports, h: TransportHooks, nodes: slice[str], name: str) -> (ref raftNode, error):
+    var err: error
+    var datadir: str
+    datadir, err = resolveDirectory(fmt.Sprintf("data/%v", name), true)
+    if err is not nil:
+        return nil, err
+    logger.Info("[INFO] Creating new raft Node with data in dir %v", datadir)
+    var ss: ref raft.FileSnapshotStore
+    ss, err = raft.NewFileSnapshotStoreWithLogger(datadir, 5, logger)
+
+    if err is not nil:
+        return nil, fmt.Errorf("unable to initialize snapshots %v", err.Error())
+    transport := tc.AddNode(name, h)
+
+    config := raft.DefaultConfig()
+    config.SnapshotThreshold = 1409600
+    config.SnapshotInterval = time.Hour
+    config.Logger = logger
+    config.ShutdownOnRemove = false
+    config.LocalID = raft.ServerID(name)
+
+    # raftpunk: an in-memory store instead of raft-boltdb, which is built
+    # against hashicorp/raft's types.
+    store := raft.NewInmemStore()
+
+    if len(nodes) > 0:
+        c := make(slice[raft.Server], 0, len(nodes))
+        for n in nodes:
+            c = append(c, raft.Server(Suffrage=raft.Voter, ID=raft.ServerID(n), Address=raft.ServerAddress(n)))
+        configuration := raft.Configuration(Servers=c)
+
+        err = raft.BootstrapCluster(config, store, store, ss, transport, configuration)
+        if err is not nil:
+            return nil, err
+    fsm := ref fuzzyFSM()
+    var r: ref raft.Raft
+    r, err = raft.NewRaft(config, fsm, store, store, ss, transport)
+    if err is not nil:
+        return nil, err
+    n := raftNode(
+        transport=transport,
+        store=store,
+        raft=r,
+        fsm=fsm,
+        log=logger,
+        name=name,
+        dir=datadir,
+    )
+    return ref n, nil
