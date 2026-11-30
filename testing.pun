@@ -1,0 +1,752 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bytes, context, fmt, io, os, reflect, sync, testing, time
+import "github.com/hashicorp/go-hclog" as hclog
+import "github.com/hashicorp/go-msgpack/v2/codec" as codec
+
+var userSnapshotErrorsOnNoData = true
+
+# Return configurations optimized for in-memory
+func inmemConfig(t: testing.TB) -> ref Config:
+    conf := DefaultConfig()
+    conf.HeartbeatTimeout = 50 * time.Millisecond
+    conf.ElectionTimeout = 50 * time.Millisecond
+    conf.LeaderLeaseTimeout = 50 * time.Millisecond
+    conf.CommitTimeout = 5 * time.Millisecond
+    conf.Logger = newTestLogger(t)
+    return conf
+
+# MockFSM is an implementation of the FSM interface, and just stores
+# the logs sequentially.
+#
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+struct MockFSM(sync.Mutex):
+    logs: slice[slice[byte]]
+    configurations: slice[Configuration]
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+struct MockFSMConfigStore(FSM):
+    pass
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+interface WrappingFSM:
+    func Underlying() -> FSM
+
+func getMockFSM(fsm: FSM) -> ref MockFSM:
+    switch type(fsm) as f:
+        case ref MockFSM:
+            return f
+        case ref MockFSMConfigStore:
+            return f.FSM as ref MockFSM
+        case WrappingFSM:
+            return getMockFSM(f.Underlying())
+
+    return nil
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+struct MockSnapshot:
+    logs: slice[slice[byte]]
+    maxIndex: int
+
+var _: ConfigurationStore = (ref MockFSMConfigStore)(nil)
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockFSM) Apply(log: ref Log) -> any:
+    m.Lock()
+    defer m.Unlock()
+    m.logs = append(m.logs, log.Data)
+    return len(m.logs)
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockFSM) Snapshot() -> (FSMSnapshot, error):
+    m.Lock()
+    defer m.Unlock()
+    return ref MockSnapshot(m.logs, len(m.logs)), nil
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockFSM) Restore(inp: io.ReadCloser) -> error:
+    m.Lock()
+    defer m.Unlock()
+    defer func():
+        _ = inp.Close()
+    hd := codec.MsgpackHandle()
+    dec := codec.NewDecoder(inp, ref hd)
+
+    m.logs = nil
+    return dec.Decode(ref m.logs)
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockFSM) Logs() -> slice[slice[byte]]:
+    m.Lock()
+    defer m.Unlock()
+    return m.logs
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockFSMConfigStore) StoreConfiguration(index: uint64, config: Configuration):
+    mm := m.FSM as ref MockFSM
+    mm.Lock()
+    defer mm.Unlock()
+    mm.configurations = append(mm.configurations, config)
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockSnapshot) Persist(sink: SnapshotSink) -> error:
+    hd := codec.MsgpackHandle()
+    enc := codec.NewEncoder(sink, ref hd)
+    if enc.Encode(m.logs[:m.maxIndex]) fails as err:
+        _ = sink.Cancel()
+        return err
+    _ = sink.Close()
+    return nil
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func (m: ref MockSnapshot) Release():
+    pass
+
+# MockMonotonicLogStore is a LogStore wrapper for testing the
+# MonotonicLogStore interface.
+struct MockMonotonicLogStore:
+    s: LogStore
+
+# IsMonotonic implements the MonotonicLogStore interface.
+func (m: ref MockMonotonicLogStore) IsMonotonic() -> bool:
+    return true
+
+# FirstIndex implements the LogStore interface.
+func (m: ref MockMonotonicLogStore) FirstIndex() -> (uint64, error):
+    return m.s.FirstIndex()
+
+# LastIndex implements the LogStore interface.
+func (m: ref MockMonotonicLogStore) LastIndex() -> (uint64, error):
+    return m.s.LastIndex()
+
+# GetLog implements the LogStore interface.
+func (m: ref MockMonotonicLogStore) GetLog(index: uint64, log: ref Log) -> error:
+    return m.s.GetLog(index, log)
+
+# StoreLog implements the LogStore interface.
+func (m: ref MockMonotonicLogStore) StoreLog(log: ref Log) -> error:
+    return m.s.StoreLog(log)
+
+# StoreLogs implements the LogStore interface.
+func (m: ref MockMonotonicLogStore) StoreLogs(logs: slice[ref Log]) -> error:
+    return m.s.StoreLogs(logs)
+
+# DeleteRange implements the LogStore interface.
+func (m: ref MockMonotonicLogStore) DeleteRange(min: uint64, max: uint64) -> error:
+    return m.s.DeleteRange(min, max)
+
+# This can be used as the destination for a logger and it'll
+# map them into calls to testing.T.Log, so that you only see
+# the logging for failed tests.
+struct testLoggerAdapter:
+    tb: testing.TB
+    prefix: str
+
+func (a: ref testLoggerAdapter) Write(d: slice[byte]) -> (int, error):
+    if d[len(d) - 1] == '\n':
+        d = d[:len(d) - 1]
+    if a.prefix != "":
+        l := a.prefix + ": " + str(d)
+        a.tb.Log(l)
+        return len(l), nil
+
+    a.tb.Log(str(d))
+    return len(d), nil
+
+func newTestLogger(tb: testing.TB) -> hclog.Logger:
+    return newTestLoggerWithPrefix(tb, "")
+
+# newTestLoggerWithPrefix returns a Logger that can be used in tests. prefix
+# will be added as the name of the logger.
+#
+# If tests are run with -v (verbose mode, or -json which implies verbose) the
+# log output will go to stderr directly. If tests are run in regular "quiet"
+# mode, logs will be sent to t.Log so that the logs only appear when a test
+# fails.
+#
+# Be careful where this is used though - calling t.Log after the test completes
+# causes a panic. This is common if you use it for a NetworkTransport for
+# example and then close the transport at the end of the test because an error
+# is logged after the test is complete.
+func newTestLoggerWithPrefix(tb: testing.TB, prefix: str) -> hclog.Logger:
+    if testing.Verbose():
+        return hclog.New(ref hclog.LoggerOptions(Name=prefix, Level=hclog.Trace))
+
+    return hclog.New(ref hclog.LoggerOptions(
+        Name=prefix,
+        Output=ref testLoggerAdapter(tb=tb, prefix=prefix),
+    ))
+
+struct cluster:
+    dirs: slice[str]
+    stores: slice[ref InmemStore]
+    fsms: slice[FSM]
+    snaps: slice[ref FileSnapshotStore]
+    trans: slice[LoopbackTransport]
+    rafts: slice[ref Raft]
+    t: ref testing.T
+    observationCh: Channel[Observation]
+    conf: ref Config
+    propagateTimeout: time.Duration
+    longstopTimeout: time.Duration
+    logger: hclog.Logger
+    startTime: time.Time
+
+    failedLock: sync.Mutex
+    failedCh: Channel[Empty]
+    failed: bool
+
+func (c: ref cluster) Merge(other: ref cluster):
+    c.dirs = append(c.dirs, *other.dirs)
+    c.stores = append(c.stores, *other.stores)
+    c.fsms = append(c.fsms, *other.fsms)
+    c.snaps = append(c.snaps, *other.snaps)
+    c.trans = append(c.trans, *other.trans)
+    c.rafts = append(c.rafts, *other.rafts)
+
+func (c: ref cluster) RemoveServer(id: ServerID):
+    for i, n in enumerate(c.rafts):
+        if n.localID == id:
+            c.rafts = append(c.rafts[:i], *c.rafts[i + 1:])
+            return
+
+# notifyFailed will close the failed channel which can signal the goroutine
+# running the test that another goroutine has detected a failure in order to
+# terminate the test.
+func (c: ref cluster) notifyFailed():
+    c.failedLock.Lock()
+    defer c.failedLock.Unlock()
+    if not c.failed:
+        c.failed = true
+        close(c.failedCh)
+
+# Failf provides a logging function that fails the tests, prints the output
+# with microseconds, and does not mysteriously eat the string. This can be
+# safely called from goroutines but won't immediately halt the test. The
+# failedCh will be closed to allow blocking functions in the main thread to
+# detect the failure and react. Note that you should arrange for the main
+# thread to block until all goroutines have completed in order to reliably
+# fail tests using this function.
+func (c: ref cluster) Failf(format: str, *args: any):
+    c.logger.Error(fmt.Sprintf(format, *args))
+    c.t.Fail()
+    c.notifyFailed()
+
+# FailNowf provides a logging function that fails the tests, prints the output
+# with microseconds, and does not mysteriously eat the string. FailNowf must be
+# called from the goroutine running the test or benchmark function, not from
+# other goroutines created during the test. Calling FailNowf does not stop
+# those other goroutines.
+func (c: ref cluster) FailNowf(format: str, *args: any):
+    c.t.Helper()
+    c.t.Fatalf(format, *args)
+
+# Close shuts down the cluster and cleans up.
+func (c: ref cluster) Close():
+    var futures: slice[Future]
+    for r in c.rafts:
+        futures = append(futures, r.Shutdown())
+
+    # Wait for shutdown
+    limit := time.AfterFunc(c.longstopTimeout, () ->
+        # We can't FailNowf here, and c.Failf won't do anything if we
+        # hang, so panic.
+        panic("timed out waiting for shutdown")
+    )
+    defer limit.Stop()
+
+    for f in futures:
+        if f.Error() fails as err:
+            c.t.Fatalf("shutdown future err: %v", err)
+
+    for d in c.dirs:
+        _ = os.RemoveAll(d)
+
+# WaitEventChan returns a channel which will signal if an observation is made
+# or a timeout occurs. It is possible to set a filter to look for specific
+# observations. Setting timeout to 0 means that it will wait forever until a
+# non-filtered observation is made.
+func (c: ref cluster) WaitEventChan(ctx: context.Context, filter: FilterFn) -> ReceiveChannel[Empty]:
+    ch := make(Channel[Empty])
+    go func():
+        defer close(ch)
+        while true:
+            select:
+                case <-ctx.Done():
+                    return
+                case o, ok := <-c.observationCh:
+                    if not ok or filter is nil or filter(ref o):
+                        return
+    return ch
+
+# WaitEvent waits until an observation is made, a timeout occurs, or a test
+# failure is signaled. It is possible to set a filter to look for specific
+# observations. Setting timeout to 0 means that it will wait forever until a
+# non-filtered observation is made or a test failure is signaled.
+func (c: ref cluster) WaitEvent(filter: FilterFn, timeout: time.Duration):
+    ctx, cancel := context.WithTimeout(context.Background(), timeout)
+    defer cancel()
+    eventCh := c.WaitEventChan(ctx, filter)
+    select:
+        case <-c.failedCh:
+            c.t.FailNow()
+        case <-eventCh:
+            pass
+
+# WaitForReplication blocks until every FSM in the cluster has the given
+# length, or the long sanity check timeout expires.
+func (c: ref cluster) WaitForReplication(fsmLength: int):
+    limitCh := time.After(c.longstopTimeout)
+
+    CHECK:
+    while true:
+        ctx, cancel := context.WithTimeout(context.Background(), c.conf.CommitTimeout)
+        defer cancel()
+        ch := c.WaitEventChan(ctx, nil)
+        select:
+            case <-c.failedCh:
+                c.t.FailNow()
+
+            case <-limitCh:
+                c.t.Fatalf("timeout waiting for replication")
+
+            case <-ch:
+                for fsmRaw in c.fsms:
+                    fsm := getMockFSM(fsmRaw)
+                    fsm.Lock()
+                    num := len(fsm.logs)
+                    fsm.Unlock()
+                    if num != fsmLength:
+                        continue CHECK
+                return
+
+# pollState takes a snapshot of the state of the cluster. This might not be
+# stable, so use GetInState() to apply some additional checks when waiting
+# for the cluster to achieve a particular state.
+func (c: ref cluster) pollState(s: RaftState) -> (slice[ref Raft], uint64):
+    var highestTerm: uint64
+    inState := make(slice[ref Raft], 0, 1)
+    for r in c.rafts:
+        if r.State() == s:
+            inState = append(inState, r)
+        term := r.getCurrentTerm()
+        if term > highestTerm:
+            highestTerm = term
+    return inState, highestTerm
+
+# GetInState polls the state of the cluster and attempts to identify when it has
+# settled into the given state.
+func (c: ref cluster) GetInState(s: RaftState) -> slice[ref Raft]:
+    c.logger.Info("starting stability test", "raft-state", s)
+    limitCh := time.After(c.longstopTimeout)
+
+    # An election should complete after 2 * max(HeartbeatTimeout, ElectionTimeout)
+    # because of the randomised timer expiring in 1 x interval ... 2 x interval.
+    # We add a bit for propagation delay. If the election fails (e.g. because
+    # two elections start at once), we will have got something through our
+    # observer channel indicating a different state (i.e. one of the nodes
+    # will have moved to candidate state) which will reset the timer.
+    #
+    # Because of an implementation peculiarity, it can actually be 3 x timeout.
+    timeout := c.conf.HeartbeatTimeout
+    if timeout < c.conf.ElectionTimeout:
+        timeout = c.conf.ElectionTimeout
+    timeout = 2 * timeout + c.conf.CommitTimeout
+    timer := time.NewTimer(timeout)
+    defer timer.Stop()
+
+    # Wait until we have a stable instate slice. Each time we see an
+    # observation a state has changed, recheck it and if it has changed,
+    # restart the timer.
+    pollStartTime := time.Now()
+    while true:
+        _, highestTerm := c.pollState(s)
+        inStateTime := time.Now()
+
+        # Sometimes this routine is called very early on before the
+        # rafts have started up. We then timeout even though no one has
+        # even started an election. So if the highest term in use is
+        # zero, we know there are no raft processes that have yet issued
+        # a RequestVote, and we set a long time out. This is fixed when
+        # we hear the first RequestVote, at which point we reset the
+        # timer.
+        if highestTerm == 0:
+            timer.Reset(c.longstopTimeout)
+        else:
+            timer.Reset(timeout)
+
+        # Filter will wake up whenever we observe a RequestVote.
+        filter := func(ob: ref Observation) -> bool:
+            switch type(ob.Data):
+                case RaftState:
+                    return true
+                case RequestVoteRequest:
+                    return true
+                default:
+                    return false
+
+        ctx, cancel := context.WithCancel(context.Background())
+        defer cancel()
+        eventCh := c.WaitEventChan(ctx, filter)
+        select:
+            case <-c.failedCh:
+                c.t.FailNow()
+
+            case <-limitCh:
+                c.t.Fatalf("timeout waiting for stable %s state", s)
+
+            case <-eventCh:
+                c.logger.Debug("resetting stability timeout")
+
+            case t, ok := <-timer.C:
+                if not ok:
+                    c.t.Fatalf("timer channel errored")
+
+                inState, highestTerm := c.pollState(s)
+                c.logger.Info(fmt.Sprintf("stable state for %s reached at %s (%d nodes), highestTerm is %d, %s from start of poll, %s from cluster start. Timeout at %s, %s after stability",
+                    s, inStateTime, len(inState), highestTerm, inStateTime.Sub(pollStartTime), inStateTime.Sub(c.startTime), t, t.Sub(inStateTime)))
+                return inState
+
+# Leader waits for the cluster to elect a leader and stay in a stable state.
+func (c: ref cluster) Leader() -> ref Raft:
+    c.t.Helper()
+    leaders := c.GetInState(Leader)
+    if len(leaders) != 1:
+        c.t.Fatalf("expected one leader: %v", leaders)
+    return leaders[0]
+
+# Followers waits for the cluster to have N-1 followers and stay in a stable
+# state.
+func (c: ref cluster) Followers() -> slice[ref Raft]:
+    expFollowers := len(c.rafts) - 1
+    return c.WaitForFollowers(expFollowers)
+
+# WaitForFollowers waits for the cluster to have a given number of followers and stay in a stable
+# state.
+func (c: ref cluster) WaitForFollowers(expFollowers: int) -> slice[ref Raft]:
+    followers := c.GetInState(Follower)
+    if len(followers) != expFollowers:
+        c.t.Fatalf("timeout waiting for %d followers (followers are %v)", expFollowers, followers)
+    return followers
+
+# FullyConnect connects all the transports together.
+func (c: ref cluster) FullyConnect():
+    c.logger.Debug("fully connecting")
+    for i, t1 in enumerate(c.trans):
+        for j, t2 in enumerate(c.trans):
+            if i != j:
+                t1.Connect(t2.LocalAddr(), t2)
+                t2.Connect(t1.LocalAddr(), t1)
+
+# Disconnect disconnects all transports from the given address.
+func (c: ref cluster) Disconnect(a: ServerAddress):
+    c.logger.Debug("disconnecting", "address", a)
+    for t in c.trans:
+        if t.LocalAddr() == a:
+            t.DisconnectAll()
+        else:
+            t.Disconnect(a)
+
+# Partition keeps the given list of addresses connected but isolates them
+# from the other members of the cluster.
+func (c: ref cluster) Partition(far: slice[ServerAddress]):
+    c.logger.Debug("partitioning", "addresses", far)
+
+    # Gather the set of nodes on the "near" side of the partition (we
+    # will call the supplied list of nodes the "far" side).
+    near := set[ServerAddress]()
+    OUTER:
+    for t in c.trans:
+        l := t.LocalAddr()
+        for a in far:
+            if l == a:
+                continue OUTER
+        near.add(l)
+
+    # Now fixup all the connections. The near side will be separated from
+    # the far side, and vice-versa.
+    for t in c.trans:
+        l := t.LocalAddr()
+        if l in near:
+            for a in far:
+                t.Disconnect(a)
+        else:
+            for a in near:
+                t.Disconnect(a)
+
+# IndexOf returns the index of the given raft instance.
+func (c: ref cluster) IndexOf(r: ref Raft) -> int:
+    for i, n in enumerate(c.rafts):
+        if n == r:
+            return i
+    return -1
+
+# EnsureLeader checks that ALL the nodes think the leader is the given expected
+# leader.
+func (c: ref cluster) EnsureLeader(t: ref testing.T, expect: ServerAddress):
+    # We assume c.Leader() has been called already; now check all the rafts
+    # think the leader is correct
+    fail := false
+    for r in c.rafts:
+        leaderAddr, _ := r.LeaderWithID()
+
+        if leaderAddr != expect:
+            if leaderAddr == "":
+                leaderAddr = "[none]"
+            if expect == "":
+                c.logger.Error("peer sees incorrect leader", "peer", r, "leader", leaderAddr, "expected-leader", "[none]")
+            else:
+                c.logger.Error("peer sees incorrect leader", "peer", r, "leader", leaderAddr, "expected-leader", expect)
+            fail = true
+    if fail:
+        t.Fatalf("at least one peer has the wrong notion of leader")
+
+# EnsureSame makes sure all the FSMs have the same contents.
+func (c: ref cluster) EnsureSame(t: ref testing.T):
+    limit := time.Now().Add(c.longstopTimeout)
+    first := getMockFSM(c.fsms[0])
+
+    CHECK:
+    first.Lock()
+    for i, fsmRaw in enumerate(c.fsms):
+        fsm := getMockFSM(fsmRaw)
+        if i == 0:
+            continue
+        fsm.Lock()
+
+        if len(first.logs) != len(fsm.logs):
+            fsm.Unlock()
+            if time.Now().After(limit):
+                t.Fatalf("FSM log length mismatch: %d %d",
+                    len(first.logs), len(fsm.logs))
+            else:
+                goto WAIT
+
+        for idx in range(len(first.logs)):
+            if not bytes.Equal(first.logs[idx], fsm.logs[idx]):
+                fsm.Unlock()
+                if time.Now().After(limit):
+                    t.Fatalf("FSM log mismatch at index %d", idx)
+                else:
+                    goto WAIT
+        if len(first.configurations) != len(fsm.configurations):
+            fsm.Unlock()
+            if time.Now().After(limit):
+                t.Fatalf("FSM configuration length mismatch: %d %d",
+                    len(first.logs), len(fsm.logs))
+            else:
+                goto WAIT
+
+        for idx in range(len(first.configurations)):
+            if not reflect.DeepEqual(first.configurations[idx], fsm.configurations[idx]):
+                fsm.Unlock()
+                if time.Now().After(limit):
+                    t.Fatalf("FSM configuration mismatch at index %d: %v, %v", idx, first.configurations[idx], fsm.configurations[idx])
+                else:
+                    goto WAIT
+        fsm.Unlock()
+
+    first.Unlock()
+    return
+
+    WAIT:
+    first.Unlock()
+    c.WaitEvent(nil, c.conf.CommitTimeout)
+    goto CHECK
+
+# getConfiguration returns the configuration of the given Raft instance, or
+# fails the test if there's an error
+func (c: ref cluster) getConfiguration(r: ref Raft) -> Configuration:
+    future := r.GetConfiguration()
+    if future.Error() fails as err:
+        c.t.Fatalf("failed to get configuration: %v", err)
+        return Configuration()
+
+    return future.Configuration()
+
+# EnsureSamePeers makes sure all the rafts have the same set of peers.
+func (c: ref cluster) EnsureSamePeers(t: ref testing.T):
+    limit := time.Now().Add(c.longstopTimeout)
+    peerSet := c.getConfiguration(c.rafts[0])
+
+    CHECK:
+    for i, raft in enumerate(c.rafts):
+        if i == 0:
+            continue
+
+        otherSet := c.getConfiguration(raft)
+        if not reflect.DeepEqual(peerSet, otherSet):
+            if time.Now().After(limit):
+                t.Fatalf("peer mismatch: %+v %+v", peerSet, otherSet)
+            else:
+                goto WAIT
+    return
+
+    WAIT:
+    c.WaitEvent(nil, c.conf.CommitTimeout)
+    goto CHECK
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+struct MakeClusterOpts:
+    Peers: int
+    Bootstrap: bool
+    Conf: ref Config
+    ConfigStoreFSM: bool
+    MakeFSMFunc: func() -> FSM
+    LongstopTimeout: time.Duration
+    MonotonicLogs: bool
+    CommitTrackingLogs: bool
+    PropagateError: bool # If true, return errors instead of calling t.Fatal
+
+# makeCluster will return a cluster with the given config and number of peers.
+# If bootstrap is true, the servers will know about each other before starting,
+# otherwise their transports will be wired up but they won't yet have configured
+# each other.
+func makeCluster(t: ref testing.T, opts: ref MakeClusterOpts) -> (ref cluster, error):
+    if opts.Conf is nil:
+        opts.Conf = inmemConfig(t)
+
+    c := ref cluster(
+        observationCh=make(Channel[Observation], 1024),
+        conf=opts.Conf,
+        # Propagation takes a maximum of 2 heartbeat timeouts (time to
+        # get a new heartbeat that would cause a commit) plus a bit.
+        propagateTimeout=opts.Conf.HeartbeatTimeout * 2 + opts.Conf.CommitTimeout,
+        longstopTimeout=5 * time.Second,
+        logger=newTestLoggerWithPrefix(t, "cluster"),
+        failedCh=make(Channel[Empty]),
+    )
+    if opts.LongstopTimeout > 0:
+        c.longstopTimeout = opts.LongstopTimeout
+
+    c.t = t
+    var configuration: Configuration
+
+    # Setup the stores and transports
+    for _ in range(opts.Peers):
+        dir, err := os.MkdirTemp("", "raft")
+        if err != nil:
+            if opts.PropagateError:
+                return nil, e"failed to create temp dir: {err}"
+            t.Fatalf("err: %v", err)
+
+        store := NewInmemStore()
+        c.dirs = append(c.dirs, dir)
+        c.stores = append(c.stores, store)
+        if opts.ConfigStoreFSM:
+            c.fsms = append(c.fsms, ref MockFSMConfigStore(
+                FSM=ref MockFSM(),
+            ))
+        else:
+            var fsm: FSM
+            if opts.MakeFSMFunc is not nil:
+                fsm = opts.MakeFSMFunc()
+            else:
+                fsm = ref MockFSM()
+            c.fsms = append(c.fsms, fsm)
+
+        dir2, snap := FileSnapTest(t)
+        c.dirs = append(c.dirs, dir2)
+        c.snaps = append(c.snaps, snap)
+
+        addr, trans := NewInmemTransport("")
+        c.trans = append(c.trans, trans)
+        localID := ServerID(f"server-{addr}")
+        if opts.Conf.ProtocolVersion < 3:
+            localID = ServerID(addr)
+        configuration.Servers = append(configuration.Servers, Server(
+            Suffrage=Voter,
+            ID=localID,
+            Address=addr,
+        ))
+
+    # Wire the transports together
+    c.FullyConnect()
+
+    # Create all the rafts
+    c.startTime = time.Now()
+    for i in range(opts.Peers):
+        var logs: LogStore
+        logs = c.stores[i]
+        store := c.stores[i]
+        snap := c.snaps[i]
+        trans := c.trans[i]
+
+        if opts.MonotonicLogs:
+            logs = ref MockMonotonicLogStore(s=logs)
+        elif opts.CommitTrackingLogs:
+            logs = NewInmemCommitTrackingStore()
+
+        peerConf := opts.Conf
+        peerConf.LocalID = configuration.Servers[i].ID
+        peerConf.Logger = newTestLoggerWithPrefix(t, str(configuration.Servers[i].ID))
+
+        if opts.Bootstrap:
+            err := BootstrapCluster(peerConf, logs, store, snap, trans, configuration)
+            if err != nil:
+                if opts.PropagateError:
+                    return nil, e"BootstrapCluster failed: {err}"
+                t.Fatalf("BootstrapCluster failed: %v", err)
+
+        raft, err := NewRaft(peerConf, c.fsms[i], logs, store, snap, trans)
+        if err != nil:
+            if opts.PropagateError:
+                return nil, e"NewRaft failed: {err}"
+            t.Fatalf("NewRaft failed: %v", err)
+
+        raft.RegisterObserver(NewObserver(c.observationCh, false, nil))
+        if err != nil:
+            if opts.PropagateError:
+                return nil, e"RegisterObserver failed: {err}"
+            t.Fatalf("RegisterObserver failed: %v", err)
+        c.rafts = append(c.rafts, raft)
+
+    return c, nil
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func MakeCluster(n: int, t: ref testing.T, conf: ref Config) -> ref cluster:
+    c, err := makeCluster(t, ref MakeClusterOpts(
+        Peers=n,
+        Bootstrap=true,
+        Conf=conf,
+    ))
+    if err != nil:
+        t.Fatalf("failed to make cluster: %v", err)
+    return c
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func MakeClusterNoBootstrap(n: int, t: ref testing.T, conf: ref Config) -> ref cluster:
+    c, err := makeCluster(t, ref MakeClusterOpts(
+        Peers=n,
+        Conf=conf,
+    ))
+    if err != nil:
+        t.Fatalf("failed to make cluster: %v", err)
+    return c
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func MakeClusterCustom(t: ref testing.T, opts: ref MakeClusterOpts) -> ref cluster:
+    c, err := makeCluster(t, opts)
+    if err != nil:
+        t.Fatalf("failed to make cluster: %v", err)
+    return c
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func MakeClusterCustomWithErr(t: ref testing.T, opts: ref MakeClusterOpts) -> (ref cluster, error):
+    opts.PropagateError = true
+    return makeCluster(t, opts)
+
+# NOTE: This is exposed for middleware testing purposes and is not a stable API
+func FileSnapTest(t: ref testing.T) -> (str, ref FileSnapshotStore):
+    # Create a test dir
+    dir, err := os.MkdirTemp("", "raft")
+    if err != nil:
+        t.Fatalf("err: %v ", err)
+
+    snap, err := NewFileSnapshotStoreWithLogger(dir, 3, newTestLogger(t))
+    if err != nil:
+        t.Fatalf("err: %v", err)
+    snap.noSync = true
+    return dir, snap
