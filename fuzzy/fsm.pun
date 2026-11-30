@@ -1,0 +1,76 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bufio, encoding.binary, fmt, hash.adler32, io, os
+import "github.com/orkhan-huseyn/raftpunk" as raft
+
+struct logHash:
+    lastHash: slice[byte]
+
+func (l: ref logHash) Add(d: slice[byte]):
+    hasher := adler32.New()
+    hasher.Write(l.lastHash)
+    hasher.Write(d)
+    l.lastHash = hasher.Sum(nil)
+
+struct applyItem:
+    index: uint64
+    term: uint64
+    data: slice[byte]
+
+func (a: ref applyItem) set(l: ref raft.Log):
+    a.index = l.Index
+    a.term = l.Term
+    a.data = make(slice[byte], len(l.Data))
+    copy(a.data, l.Data)
+
+struct fuzzyFSM(logHash):
+    lastTerm: uint64
+    lastIndex: uint64
+    applied: slice[applyItem]
+
+func (f: ref fuzzyFSM) Apply(l: ref raft.Log) -> any:
+    if l.Index <= f.lastIndex:
+        panic(fmt.Errorf("fsm.Apply received log entry with invalid Index %v (lastIndex we saw was %d)", l, f.lastIndex))
+    if l.Term < f.lastTerm:
+        panic(fmt.Errorf("fsm.Apply received log entry with invalid Term %v (lastTerm we saw was %d)", l, f.lastTerm))
+    f.lastIndex = l.Index
+    f.lastTerm = l.Term
+    f.Add(l.Data)
+    f.applied = append(f.applied, applyItem())
+    f.applied[len(f.applied) - 1].set(l)
+    return nil
+
+func (f: ref fuzzyFSM) WriteTo(fn: str) -> error:
+    fw := os.Create(fn)?
+    defer fw.Close()
+    w := bufio.NewWriter(fw)
+    defer w.Flush()
+    for i in f.applied:
+        fmt.Fprintf(w, "%d.%8d: %X\n", i.term, i.index, i.data)
+    return nil
+
+func (f: ref fuzzyFSM) Snapshot() -> (raft.FSMSnapshot, error):
+    s := deref f
+    return ref s, nil
+
+func (f: ref fuzzyFSM) Restore(r: io.ReadCloser) -> error:
+    err := binary.Read(r, binary.LittleEndian, ref f.lastTerm)
+    if err is nil:
+        err = binary.Read(r, binary.LittleEndian, ref f.lastIndex)
+    if err is nil:
+        f.lastHash = make(slice[byte], adler32.Size)
+        _, err = r.Read(f.lastHash)
+    return err
+
+func (f: ref fuzzyFSM) Persist(sink: raft.SnapshotSink) -> error:
+    err := binary.Write(sink, binary.LittleEndian, f.lastTerm)
+    if err is nil:
+        err = binary.Write(sink, binary.LittleEndian, f.lastIndex)
+    if err is nil:
+        _, err = sink.Write(f.lastHash)
+    return err
+
+func (f: ref fuzzyFSM) Release():
+    pass

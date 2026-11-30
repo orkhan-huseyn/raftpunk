@@ -1,0 +1,62 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import fmt, sync, testing
+import "github.com/orkhan-huseyn/raftpunk" as raft
+
+# AppendEntriesVerifier looks at all the AppendEntry RPC request and verifies that only one node sends AE requests for any given term
+# it also verifies that the request only comes from the node indicated as the leader in the AE message.
+struct appendEntriesVerifier(sync.RWMutex):
+    leaderForTerm: dict[uint64, str]
+    errors: slice[str]
+
+func (v: ref appendEntriesVerifier) Report(t: ref testing.T):
+    v.Lock()
+    defer v.Unlock()
+    for e in v.errors:
+        t.Error(e)
+
+func (v: ref appendEntriesVerifier) Init():
+    v.Lock()
+    defer v.Unlock()
+    v.leaderForTerm = make(dict[uint64, str])
+    v.errors = make(slice[str], 0, 10)
+
+func (v: ref appendEntriesVerifier) PreRPC(src, target: str, r: ref raft.RPC) -> error:
+    return nil
+
+func (v: ref appendEntriesVerifier) PostRPC(src, target: str, req: ref raft.RPC, res: ref raft.RPCResponse) -> error:
+    return nil
+
+func (v: ref appendEntriesVerifier) PreRequestVote(src, target: str, rv: ref raft.RequestVoteRequest) -> (ref raft.RequestVoteResponse, error):
+    return nil, nil
+
+func (v: ref appendEntriesVerifier) PreAppendEntries(src, target: str, req: ref raft.AppendEntriesRequest) -> (ref raft.AppendEntriesResponse, error):
+    term := req.Term
+    var ldr: str
+    if len(req.RPCHeader.Addr) > 0:
+        ldr = str(req.RPCHeader.Addr)
+    else:
+        ldr = str(req.Leader)
+
+    if ldr != src:
+        v.Lock()
+        defer v.Unlock()
+        v.errors = append(v.errors, fmt.Sprintf("Node %v sent an appendEntries request for term %d that said the leader was some other node %v", src, term, ldr))
+    v.RLock()
+    tl, exists := v.leaderForTerm[term]
+    v.RUnlock()
+    if exists and tl != ldr:
+        v.Lock()
+        defer v.Unlock()
+        v.errors = append(v.errors, fmt.Sprintf("Node %v sent an AppendEntries request for term %d, but node %v had already done some, multiple leaders for same term!", src, term, tl))
+    if not exists:
+        v.Lock()
+        tl, exists := v.leaderForTerm[term]
+        if exists and tl != ldr:
+            v.errors = append(v.errors, fmt.Sprintf("Node %v sent an AppendEntries request for term %d, but node %v had already done some, multiple leaders for same term!", src, term, tl))
+        if not exists:
+            v.leaderForTerm[term] = ldr
+        v.Unlock()
+    return nil, nil
