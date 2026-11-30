@@ -1,0 +1,284 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bytes, reflect, testing, time
+
+const TTInmem = 0
+
+# NOTE: must be last
+const numTestTransports = 1
+
+func NewTestTransport(ttype: int, addr: ServerAddress) -> (ServerAddress, LoopbackTransport):
+    switch ttype:
+        case TTInmem:
+            return NewInmemTransport(addr)
+        default:
+            panic("Unknown transport type")
+
+func TestTransport_StartStop(t: ref testing.T):
+    for ttype in range(numTestTransports):
+        _, trans := NewTestTransport(ttype, "")
+        if trans.Close() fails as err:
+            t.Fatalf("err: %v", err)
+
+func TestTransport_AppendEntries(t: ref testing.T):
+    for ttype in range(numTestTransports):
+        addr1, trans1 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans1.Close()
+        rpcCh := trans1.Consumer()
+
+        # Make the RPC request
+        args := AppendEntriesRequest(
+            Term=10,
+            PrevLogEntry=100,
+            PrevLogTerm=4,
+            Entries=[
+                ref Log(
+                    Index=101,
+                    Term=4,
+                    Type=LogNoop,
+                ),
+            ],
+            LeaderCommitIndex=90,
+            RPCHeader=RPCHeader(Addr=slice[byte]("cartman")),
+        )
+
+        resp := AppendEntriesResponse(
+            Term=4,
+            LastLog=90,
+            Success=true,
+        )
+
+        # Listen for a request
+        go func():
+            select:
+                case rpc := <-rpcCh:
+                    # Verify the command
+                    req := rpc.Command as ref AppendEntriesRequest
+                    if not reflect.DeepEqual(req, ref args):
+                        t.Errorf("command mismatch: %#v %#v", deref req, args)
+                        return
+                    rpc.Respond(ref resp, nil)
+
+                case <-time.After(200 * time.Millisecond):
+                    t.Errorf("timeout")
+
+        # Transport 2 makes outbound request
+        addr2, trans2 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans2.Close()
+
+        trans1.Connect(addr2, trans2)
+        trans2.Connect(addr1, trans1)
+
+        var out: AppendEntriesResponse
+        if trans2.AppendEntries("id1", trans1.LocalAddr(), ref args, ref out) fails as err:
+            t.Fatalf("err: %v", err)
+
+        # Verify the response
+        if not reflect.DeepEqual(resp, out):
+            t.Fatalf("command mismatch: %#v %#v", resp, out)
+
+func TestTransport_AppendEntriesPipeline(t: ref testing.T):
+    for ttype in range(numTestTransports):
+        addr1, trans1 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans1.Close()
+        rpcCh := trans1.Consumer()
+
+        # Make the RPC request
+        args := AppendEntriesRequest(
+            Term=10,
+            PrevLogEntry=100,
+            PrevLogTerm=4,
+            Entries=[
+                ref Log(
+                    Index=101,
+                    Term=4,
+                    Type=LogNoop,
+                ),
+            ],
+            LeaderCommitIndex=90,
+            RPCHeader=RPCHeader(Addr=slice[byte]("cartman")),
+        )
+
+        resp := AppendEntriesResponse(
+            Term=4,
+            LastLog=90,
+            Success=true,
+        )
+
+        # Listen for a request
+        go func():
+            for _ in range(10):
+                select:
+                    case rpc := <-rpcCh:
+                        # Verify the command
+                        req := rpc.Command as ref AppendEntriesRequest
+                        if not reflect.DeepEqual(req, ref args):
+                            t.Errorf("command mismatch: %#v %#v", deref req, args)
+                            return
+                        rpc.Respond(ref resp, nil)
+
+                    case <-time.After(200 * time.Millisecond):
+                        t.Errorf("timeout")
+                        return
+
+        # Transport 2 makes outbound request
+        addr2, trans2 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans2.Close()
+
+        trans1.Connect(addr2, trans2)
+        trans2.Connect(addr1, trans1)
+
+        pipeline, err := trans2.AppendEntriesPipeline("id1", trans1.LocalAddr())
+        if err != nil:
+            t.Fatalf("err: %v", err)
+        defer func():
+            _ = pipeline.Close()
+        for _ in range(10):
+            out := ref AppendEntriesResponse()
+            _, err := pipeline.AppendEntries(ref args, out)
+            if err != nil:
+                t.Fatalf("err: %v", err)
+
+        respCh := pipeline.Consumer()
+        for _ in range(10):
+            select:
+                case ready := <-respCh:
+                    # Verify the response
+                    if not reflect.DeepEqual(ref resp, ready.Response()):
+                        t.Fatalf("command mismatch: %#v %#v", ref resp, ready.Response())
+                case <-time.After(200 * time.Millisecond):
+                    t.Fatalf("timeout")
+
+func TestTransport_RequestVote(t: ref testing.T):
+    for ttype in range(numTestTransports):
+        addr1, trans1 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans1.Close()
+        rpcCh := trans1.Consumer()
+
+        # Make the RPC request
+        args := RequestVoteRequest(
+            Term=20,
+            LastLogIndex=100,
+            LastLogTerm=19,
+            RPCHeader=RPCHeader(Addr=slice[byte]("butters")),
+        )
+        resp := RequestVoteResponse(
+            Term=100,
+            Granted=false,
+        )
+
+        # Listen for a request
+        go func():
+            select:
+                case rpc := <-rpcCh:
+                    # Verify the command
+                    req := rpc.Command as ref RequestVoteRequest
+                    if not reflect.DeepEqual(req, ref args):
+                        t.Errorf("command mismatch: %#v %#v", deref req, args)
+                        return
+
+                    rpc.Respond(ref resp, nil)
+
+                case <-time.After(200 * time.Millisecond):
+                    t.Errorf("timeout")
+
+        # Transport 2 makes outbound request
+        addr2, trans2 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans2.Close()
+
+        trans1.Connect(addr2, trans2)
+        trans2.Connect(addr1, trans1)
+
+        var out: RequestVoteResponse
+        if trans2.RequestVote("id1", trans1.LocalAddr(), ref args, ref out) fails as err:
+            t.Fatalf("err: %v", err)
+
+        # Verify the response
+        if not reflect.DeepEqual(resp, out):
+            t.Fatalf("command mismatch: %#v %#v", resp, out)
+
+func TestTransport_InstallSnapshot(t: ref testing.T):
+    for ttype in range(numTestTransports):
+        addr1, trans1 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans1.Close()
+        rpcCh := trans1.Consumer()
+
+        # Make the RPC request
+        args := InstallSnapshotRequest(
+            Term=10,
+            LastLogIndex=100,
+            LastLogTerm=9,
+            Peers=slice[byte]("blah blah"),
+            Size=10,
+            RPCHeader=RPCHeader(Addr=slice[byte]("kyle")),
+        )
+
+        resp := InstallSnapshotResponse(
+            Term=10,
+            Success=true,
+        )
+
+        # Listen for a request
+        go func():
+            select:
+                case rpc := <-rpcCh:
+                    # Verify the command
+                    req := rpc.Command as ref InstallSnapshotRequest
+                    if not reflect.DeepEqual(req, ref args):
+                        t.Errorf("command mismatch: %#v %#v", deref req, args)
+                        return
+
+                    # Try to read the bytes
+                    buf := make(slice[byte], 10)
+                    _, _ = rpc.Reader.Read(buf)
+
+                    # Compare
+                    if not bytes.Equal(buf, slice[byte]("0123456789")):
+                        t.Errorf("bad buf %v", buf)
+                        return
+
+                    rpc.Respond(ref resp, nil)
+
+                case <-time.After(200 * time.Millisecond):
+                    t.Errorf("timeout")
+
+        # Transport 2 makes outbound request
+        addr2, trans2 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans2.Close()
+
+        trans1.Connect(addr2, trans2)
+        trans2.Connect(addr1, trans1)
+
+        # Create a buffer
+        buf := bytes.NewBuffer(slice[byte]("0123456789"))
+
+        var out: InstallSnapshotResponse
+        if trans2.InstallSnapshot("id1", trans1.LocalAddr(), ref args, ref out, buf) fails as err:
+            t.Fatalf("err: %v", err)
+
+        # Verify the response
+        if not reflect.DeepEqual(resp, out):
+            t.Fatalf("command mismatch: %#v %#v", resp, out)
+
+func TestTransport_EncodeDecode(t: ref testing.T):
+    for ttype in range(numTestTransports):
+        _, trans1 := NewTestTransport(ttype, "")
+        defer func():
+            _ = trans1.Close()
+
+        local := trans1.LocalAddr()
+        enc := trans1.EncodePeer("aaaa", local)
+        dec := trans1.DecodePeer(enc)
+
+        if dec != local:
+            t.Fatalf("enc/dec fail: %v %v", dec, local)
