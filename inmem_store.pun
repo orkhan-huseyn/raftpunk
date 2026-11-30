@@ -1,0 +1,130 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import sync, sync.atomic
+
+var _: CommitTrackingLogStore = ref InmemCommitTrackingStore()
+
+# InmemStore implements the LogStore and StableStore interface.
+# It should NOT EVER be used for production. It is used only for
+# unit tests. Use the MDBStore implementation instead.
+struct InmemStore:
+    l: sync.RWMutex
+    lowIndex: uint64
+    highIndex: uint64
+    logs: dict[uint64, ref Log]
+    kv: dict[str, slice[byte]]
+    kvInt: dict[str, uint64]
+
+# NewInmemStore returns a new in-memory backend. Do not ever
+# use for production. Only for testing.
+func NewInmemStore() -> ref InmemStore:
+    i := ref InmemStore(
+        logs=make(dict[uint64, ref Log]),
+        kv=make(dict[str, slice[byte]]),
+        kvInt=make(dict[str, uint64]),
+    )
+    return i
+
+# FirstIndex implements the LogStore interface.
+func (i: ref InmemStore) FirstIndex() -> (uint64, error):
+    i.l.RLock()
+    defer i.l.RUnlock()
+    return i.lowIndex, nil
+
+# LastIndex implements the LogStore interface.
+func (i: ref InmemStore) LastIndex() -> (uint64, error):
+    i.l.RLock()
+    defer i.l.RUnlock()
+    return i.highIndex, nil
+
+# GetLog implements the LogStore interface.
+func (i: ref InmemStore) GetLog(index: uint64, log: ref Log) -> error:
+    i.l.RLock()
+    defer i.l.RUnlock()
+    l, ok := i.logs[index]
+    if not ok:
+        return ErrLogNotFound
+    deref log = deref l
+    return nil
+
+# StoreLog implements the LogStore interface.
+func (i: ref InmemStore) StoreLog(log: ref Log) -> error:
+    return i.StoreLogs([log])
+
+# StoreLogs implements the LogStore interface.
+func (i: ref InmemStore) StoreLogs(logs: slice[ref Log]) -> error:
+    i.l.Lock()
+    defer i.l.Unlock()
+    for l in logs:
+        i.logs[l.Index] = l
+        if i.lowIndex == 0:
+            i.lowIndex = l.Index
+        if l.Index > i.highIndex:
+            i.highIndex = l.Index
+    return nil
+
+# DeleteRange implements the LogStore interface.
+func (i: ref InmemStore) DeleteRange(min, max: uint64) -> error:
+    i.l.Lock()
+    defer i.l.Unlock()
+    j := min
+    while j <= max:
+        delete(i.logs, j)
+        j += 1
+    if min <= i.lowIndex:
+        i.lowIndex = max + 1
+    if max >= i.highIndex:
+        i.highIndex = min - 1
+    if i.lowIndex > i.highIndex:
+        i.lowIndex = 0
+        i.highIndex = 0
+    return nil
+
+# Set implements the StableStore interface.
+func (i: ref InmemStore) Set(key: slice[byte], val: slice[byte]) -> error:
+    i.l.Lock()
+    defer i.l.Unlock()
+    i.kv[str(key)] = val
+    return nil
+
+# Get implements the StableStore interface.
+func (i: ref InmemStore) Get(key: slice[byte]) -> (slice[byte], error):
+    i.l.RLock()
+    defer i.l.RUnlock()
+    val := i.kv[str(key)]
+    if val is nil:
+        return nil, e"not found"
+    return val, nil
+
+# SetUint64 implements the StableStore interface.
+func (i: ref InmemStore) SetUint64(key: slice[byte], val: uint64) -> error:
+    i.l.Lock()
+    defer i.l.Unlock()
+    i.kvInt[str(key)] = val
+    return nil
+
+# GetUint64 implements the StableStore interface.
+func (i: ref InmemStore) GetUint64(key: slice[byte]) -> (uint64, error):
+    i.l.RLock()
+    defer i.l.RUnlock()
+    return i.kvInt[str(key)], nil
+
+struct InmemCommitTrackingStore(InmemStore):
+    commitIndex: atomic.Uint64
+
+# NewInmemCommitTrackingStore returns a new in-memory backend that tracks the commit index. Do not ever
+# use for production. Only for testing.
+func NewInmemCommitTrackingStore() -> ref InmemCommitTrackingStore:
+    i := ref InmemCommitTrackingStore(
+        InmemStore=deref NewInmemStore(),
+    )
+    return i
+
+func (i: ref InmemCommitTrackingStore) StageCommitIndex(index: uint64) -> error:
+    i.commitIndex.Store(index)
+    return nil
+
+func (i: ref InmemCommitTrackingStore) GetCommitIndex() -> (uint64, error):
+    return i.commitIndex.Load(), nil
