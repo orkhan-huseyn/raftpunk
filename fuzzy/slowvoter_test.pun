@@ -1,0 +1,80 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import math.rand, testing, time
+import "github.com/orkhan-huseyn/raftpunk" as raft
+
+# 5 node cluster where 2 nodes always see a delay in getting a request vote msg.
+func TestRaft_SlowSendVote(t: ref testing.T):
+    hooks := NewSlowVoter("sv_0", "sv_1")
+    cluster := newRaftCluster(t, testLogWriter, "sv", 5, hooks)
+    s := newApplySource("SlowSendVote")
+    ac := cluster.ApplyN(t, time.Minute, s, 10000)
+    cluster.Stop(t, time.Minute)
+    hooks.Report(t)
+    cluster.VerifyLog(t, ac)
+    cluster.VerifyFSM(t)
+
+# 5 node cluster where vote results from 3 nodes are slow to turn up.
+# [they see the vote request normally, but their response is slow]
+func TestRaft_SlowRecvVote(t: ref testing.T):
+    hooks := NewSlowVoter("svr_1", "svr_4", "svr_3")
+    hooks.mode = SlowRecv
+    cluster := newRaftCluster(t, testLogWriter, "svr", 5, hooks)
+    s := newApplySource("SlowRecvVote")
+    ac := cluster.ApplyN(t, time.Minute, s, 10000)
+    cluster.Stop(t, time.Minute)
+    hooks.Report(t)
+    cluster.VerifyLog(t, ac)
+    cluster.VerifyFSM(t)
+
+type SlowVoterMode int
+
+const SlowSend: SlowVoterMode = 0
+const SlowRecv: SlowVoterMode = 1
+
+struct SlowVoter:
+    verifier: appendEntriesVerifier
+    slowNodes: dict[str, bool]
+    delayMin: time.Duration
+    delayMax: time.Duration
+    mode: SlowVoterMode
+
+func NewSlowVoter(*slowNodes: str) -> ref SlowVoter:
+    sv := SlowVoter(
+        slowNodes=make(dict[str, bool], len(slowNodes)),
+        delayMin=time.Second,
+        delayMax=time.Second * 2,
+        mode=SlowSend,
+    )
+    for n in slowNodes:
+        sv.slowNodes[n] = true
+    sv.verifier.Init()
+    return ref sv
+
+func (sv: ref SlowVoter) Report(t: ref testing.T):
+    sv.verifier.Report(t)
+
+func (sv: ref SlowVoter) PreRPC(s, t: str, r: ref raft.RPC) -> error:
+    return nil
+
+func (sv: ref SlowVoter) nap():
+    d := sv.delayMin + time.Duration(rand.Int63n((sv.delayMax - sv.delayMin).Nanoseconds()))
+    time.Sleep(d)
+
+func (sv: ref SlowVoter) PostRPC(src, target: str, r: ref raft.RPC, res: ref raft.RPCResponse) -> error:
+    if sv.mode == SlowRecv and sv.slowNodes[target]:
+        _, ok := r.Command as? ref raft.RequestVoteRequest
+        if ok:
+            sv.nap()
+    return nil
+
+func (sv: ref SlowVoter) PreRequestVote(src, target: str, v: ref raft.RequestVoteRequest) -> (ref raft.RequestVoteResponse, error):
+    if sv.mode == SlowSend and sv.slowNodes[target]:
+        sv.nap()
+    return nil, nil
+
+func (sv: ref SlowVoter) PreAppendEntries(src, target: str, v: ref raft.AppendEntriesRequest) -> (ref raft.AppendEntriesResponse, error):
+    sv.verifier.PreAppendEntries(src, target, v)
+    return nil, nil
