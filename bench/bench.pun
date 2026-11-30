@@ -1,0 +1,132 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+# raftbench provides common benchmarking functions which can be used by
+# anything which implements the raft.LogStore and raft.StableStore interfaces.
+# All functions accept these interfaces and perform benchmarking. This
+# makes comparing backend performance easier by sharing the tests.
+
+import testing
+import "github.com/orkhan-huseyn/raftpunk" as raft
+
+func FirstIndex(b: ref testing.B, store: raft.LogStore):
+    # Create some fake data
+    var logs: slice[ref raft.Log]
+    for i in range(1, 10):
+        logs = append(logs, ref raft.Log(Index=uint64(i), Data=slice[byte]("data")))
+    if store.StoreLogs(logs) fails as err:
+        b.Fatalf("err: %s", err)
+    b.ResetTimer()
+
+    # Run FirstIndex a number of times
+    for _ in range(b.N):
+        _, _ = store.FirstIndex()
+
+func LastIndex(b: ref testing.B, store: raft.LogStore):
+    # Create some fake data
+    var logs: slice[ref raft.Log]
+    for i in range(1, 10):
+        logs = append(logs, ref raft.Log(Index=uint64(i), Data=slice[byte]("data")))
+    if store.StoreLogs(logs) fails as err:
+        b.Fatalf("err: %s", err)
+    b.ResetTimer()
+
+    # Run LastIndex a number of times
+    for _ in range(b.N):
+        _, _ = store.LastIndex()
+
+func GetLog(b: ref testing.B, store: raft.LogStore):
+    # Create some fake data
+    var logs: slice[ref raft.Log]
+    for i in range(1, 10):
+        logs = append(logs, ref raft.Log(Index=uint64(i), Data=slice[byte]("data")))
+    if store.StoreLogs(logs) fails as err:
+        b.Fatalf("err: %s", err)
+    b.ResetTimer()
+
+    # Run GetLog a number of times
+    for _ in range(b.N):
+        if store.GetLog(5, ref raft.Log()) fails as err:
+            b.Fatalf("err: %s", err)
+
+func StoreLog(b: ref testing.B, store: raft.LogStore):
+    # Run StoreLog a number of times
+    for n in range(b.N):
+        log := ref raft.Log(Index=uint64(n), Data=slice[byte]("data"))
+        if store.StoreLog(log) fails as err:
+            b.Fatalf("err: %s", err)
+
+func StoreLogs(b: ref testing.B, store: raft.LogStore):
+    # Run StoreLogs a number of times. We want to set multiple logs each
+    # run, so we create 3 logs with incrementing indexes for each iteration.
+    for n in range(b.N):
+        b.StopTimer()
+        offset := 3 * (n + 1)
+        logs := [
+            ref raft.Log(Index=uint64(offset - 2), Data=slice[byte]("data")),
+            ref raft.Log(Index=uint64(offset - 1), Data=slice[byte]("data")),
+            ref raft.Log(Index=uint64(offset), Data=slice[byte]("data")),
+        ]
+        b.StartTimer()
+
+        if store.StoreLogs(logs) fails as err:
+            b.Fatalf("err: %s", err)
+
+func DeleteRange(b: ref testing.B, store: raft.LogStore):
+    # Create some fake data. In this case, we create 3 new log entries for each
+    # test case, and separate them by index in multiples of 10. This allows
+    # some room so that we can test deleting ranges with "extra" logs
+    # to ensure we stop going to the database once our max index is hit.
+    var logs: slice[ref raft.Log]
+    for n in range(b.N):
+        offset := 10 * n
+        for i in range(offset, offset + 3):
+            logs = append(logs, ref raft.Log(Index=uint64(i), Data=slice[byte]("data")))
+    if store.StoreLogs(logs) fails as err:
+        b.Fatalf("err: %s", err)
+    b.ResetTimer()
+
+    # Delete a range of the data
+    for n in range(b.N):
+        offset := 10 * n
+        if store.DeleteRange(uint64(offset), uint64(offset + 9)) fails as err:
+            b.Fatalf("err: %s", err)
+
+func Set(b: ref testing.B, store: raft.StableStore):
+    # Run Set a number of times
+    for n in range(b.N):
+        if store.Set(slice[byte]([byte(n)]), slice[byte]("val")) fails as err:
+            b.Fatalf("err: %s", err)
+
+func Get(b: ref testing.B, store: raft.StableStore):
+    # Create some fake data
+    for i in range(1, 10):
+        if store.Set(slice[byte]([byte(i)]), slice[byte]("val")) fails as err:
+            b.Fatalf("err: %s", err)
+    b.ResetTimer()
+
+    # Run Get a number of times
+    for _ in range(b.N):
+        _, err := store.Get(slice[byte]([0x05]))
+        if err != nil:
+            b.Fatalf("err: %s", err)
+
+func SetUint64(b: ref testing.B, store: raft.StableStore):
+    # Run SetUint64 a number of times
+    for n in range(b.N):
+        if store.SetUint64(slice[byte]([byte(n)]), uint64(n)) fails as err:
+            b.Fatalf("err: %s", err)
+
+func GetUint64(b: ref testing.B, store: raft.StableStore):
+    # Create some fake data
+    for i in range(10):
+        if store.SetUint64(slice[byte]([byte(i)]), uint64(i)) fails as err:
+            b.Fatalf("err: %s", err)
+    b.ResetTimer()
+
+    # Run GetUint64 a number of times
+    for _ in range(b.N):
+        _, err := store.GetUint64(slice[byte]([0x05]))
+        if err != nil:
+            b.Fatalf("err: %s", err)

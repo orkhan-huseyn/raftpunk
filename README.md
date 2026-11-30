@@ -5,6 +5,7 @@ raftpunk [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-bri
 > [Pun](https://github.com/orkhan-huseyn/pun).** The functionality, API and documentation
 > are those of hashicorp/raft; only the source language changed. The package is named
 > `raftpunk`, so where the documentation below says `raft.NewRaft`, read `raftpunk.NewRaft`.
+> Likewise the benchmark helpers package is `bench` (upstream: `raftbench`).
 > Ported from upstream commit `dd4346d`. Licensed under MPL-2.0, as the original.
 
 raft is a [Go](http://www.golang.org) library that manages a replicated
