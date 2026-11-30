@@ -1,0 +1,439 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bufio, bytes, encoding.json, fmt, hash, hash.crc64, io, os, path.filepath, runtime, sort, strings, time
+import "github.com/hashicorp/go-hclog" as hclog
+
+const testPath = "permTest"
+const snapPath = "snapshots"
+const metaFilePath = "meta.json"
+const stateFilePath = "state.bin"
+const tmpSuffix = ".tmp"
+
+# FileSnapshotStore implements the SnapshotStore interface and allows
+# snapshots to be made on the local disk.
+struct FileSnapshotStore:
+    path: str
+    retain: int
+    logger: hclog.Logger
+
+    # noSync, if true, skips crash-safe file fsync api calls.
+    # It's a private field, only used in testing
+    noSync: bool
+
+type snapMetaSlice slice[ref fileSnapshotMeta]
+
+# FileSnapshotSink implements SnapshotSink with a file.
+struct FileSnapshotSink:
+    store: ref FileSnapshotStore
+    logger: hclog.Logger
+    dir: str
+    parentDir: str
+    meta: fileSnapshotMeta
+
+    noSync: bool
+
+    stateFile: ref os.File
+    stateHash: hash.Hash64
+    buffered: ref bufio.Writer
+
+    closed: bool
+
+# fileSnapshotMeta is stored on disk. We also put a CRC
+# on disk so that we can verify the snapshot.
+struct fileSnapshotMeta(SnapshotMeta):
+    CRC: slice[byte]
+
+# bufferedFile is returned when we open a snapshot. This way
+# reads are buffered and the file still gets closed.
+struct bufferedFile:
+    bh: ref bufio.Reader
+    fh: ref os.File
+
+func (b: ref bufferedFile) Read(p: slice[byte]) -> (int, error):
+    return b.bh.Read(p)
+
+func (b: ref bufferedFile) Close() -> error:
+    return b.fh.Close()
+
+# NewFileSnapshotStoreWithLogger creates a new FileSnapshotStore based
+# on a base directory. The `retain` parameter controls how many
+# snapshots are retained. Must be at least 1.
+func NewFileSnapshotStoreWithLogger(base: str, retain: int, logger: hclog.Logger) -> (ref FileSnapshotStore, error):
+    if retain < 1:
+        return nil, e"must retain at least one snapshot"
+    if logger is nil:
+        logger = hclog.New(ref hclog.LoggerOptions(
+            Name="snapshot",
+            Output=hclog.DefaultOutput,
+            Level=hclog.DefaultLevel,
+        ))
+
+    # Ensure our path exists
+    path := filepath.Join(base, snapPath)
+    err := os.MkdirAll(path, 0o755)
+    if err != nil and not os.IsExist(err):
+        return nil, fmt.Errorf("snapshot path not accessible: %v", err)
+
+    # Setup the store
+    store := ref FileSnapshotStore(
+        path=path,
+        retain=retain,
+        logger=logger,
+    )
+
+    # Do a permissions test
+    if store.testPermissions() fails as err:
+        return nil, fmt.Errorf("permissions test failed: %v", err)
+    return store, nil
+
+# NewFileSnapshotStore creates a new FileSnapshotStore based
+# on a base directory. The `retain` parameter controls how many
+# snapshots are retained. Must be at least 1.
+func NewFileSnapshotStore(base: str, retain: int, logOutput: io.Writer) -> (ref FileSnapshotStore, error):
+    if logOutput is nil:
+        logOutput = os.Stderr
+    return NewFileSnapshotStoreWithLogger(base, retain, hclog.New(ref hclog.LoggerOptions(
+        Name="snapshot",
+        Output=logOutput,
+        Level=hclog.DefaultLevel,
+    )))
+
+# testPermissions tries to touch a file in our path to see if it works.
+func (f: ref FileSnapshotStore) testPermissions() -> error:
+    path := filepath.Join(f.path, testPath)
+    fh := os.Create(path)?
+    fh.Close()?
+    os.Remove(path)?
+    return nil
+
+# snapshotName generates a name for the snapshot.
+func snapshotName(term, index: uint64) -> str:
+    now := time.Now()
+    msec := now.UnixNano() / int64(time.Millisecond)
+    return f"{term:d}-{index:d}-{msec:d}"
+
+# Create is used to start a new snapshot
+func (f: ref FileSnapshotStore) Create(version: SnapshotVersion, index, term: uint64,
+        configuration: Configuration, configurationIndex: uint64, trans: Transport) -> (SnapshotSink, error):
+    # We only support version 1 snapshots at this time.
+    if version != 1:
+        return nil, e"unsupported snapshot version {version:d}"
+
+    # Create a new path
+    name := snapshotName(term, index)
+    path := filepath.Join(f.path, name + tmpSuffix)
+    f.logger.Info("creating new snapshot", "path", path)
+
+    # Make the directory
+    if os.MkdirAll(path, 0o755) fails as err:
+        f.logger.Error("failed to make snapshot directly", "error", err)
+        return nil, err
+
+    # Create the sink
+    sink := ref FileSnapshotSink(
+        store=f,
+        logger=f.logger,
+        dir=path,
+        parentDir=f.path,
+        noSync=f.noSync,
+        meta=fileSnapshotMeta(
+            SnapshotMeta=SnapshotMeta(
+                Version=version,
+                ID=name,
+                Index=index,
+                Term=term,
+                Peers=encodePeers(configuration, trans),
+                Configuration=configuration,
+                ConfigurationIndex=configurationIndex,
+            ),
+            CRC=nil,
+        ),
+    )
+
+    # Write out the meta data
+    if sink.writeMeta() fails as err:
+        f.logger.Error("failed to write metadata", "error", err)
+        return nil, err
+
+    # Open the state file
+    statePath := filepath.Join(path, stateFilePath)
+    fh, err := os.Create(statePath)
+    if err != nil:
+        f.logger.Error("failed to create state file", "error", err)
+        return nil, err
+    sink.stateFile = fh
+
+    # Create a CRC64 hash
+    sink.stateHash = crc64.New(crc64.MakeTable(crc64.ECMA))
+
+    # Wrap both the hash and file in a MultiWriter with buffering
+    multi := io.MultiWriter(sink.stateFile, sink.stateHash)
+    sink.buffered = bufio.NewWriter(multi)
+
+    # Done
+    return sink, nil
+
+# List returns available snapshots in the store.
+func (f: ref FileSnapshotStore) List() -> (slice[ref SnapshotMeta], error):
+    # Get the eligible snapshots
+    snapshots, err := f.getSnapshots()
+    if err != nil:
+        f.logger.Error("failed to get snapshots", "error", err)
+        return nil, err
+
+    var snapMeta: slice[ref SnapshotMeta]
+    for meta in snapshots:
+        snapMeta = append(snapMeta, ref meta.SnapshotMeta)
+        if len(snapMeta) == f.retain:
+            break
+    return snapMeta, nil
+
+# getSnapshots returns all the known snapshots.
+func (f: ref FileSnapshotStore) getSnapshots() -> (slice[ref fileSnapshotMeta], error):
+    # Get the eligible snapshots
+    snapshots, err := os.ReadDir(f.path)
+    if err != nil:
+        f.logger.Error("failed to scan snapshot directory", "error", err)
+        return nil, err
+
+    # Populate the metadata
+    var snapMeta: slice[ref fileSnapshotMeta]
+    for snap in snapshots:
+        # Ignore any files
+        if not snap.IsDir():
+            continue
+
+        # Ignore any temporary snapshots
+        dirName := snap.Name()
+        if strings.HasSuffix(dirName, tmpSuffix):
+            f.logger.Warn("found temporary snapshot", "name", dirName)
+            continue
+
+        # Try to read the meta data
+        meta, err := f.readMeta(dirName)
+        if err != nil:
+            f.logger.Warn("failed to read metadata", "name", dirName, "error", err)
+            continue
+
+        # Make sure we can understand this version.
+        if meta.Version < SnapshotVersionMin or meta.Version > SnapshotVersionMax:
+            f.logger.Warn("snapshot version not supported", "name", dirName, "version", meta.Version)
+            continue
+
+        # Append, but only return up to the retain count
+        snapMeta = append(snapMeta, meta)
+
+    # Sort the snapshot, reverse so we get new -> old
+    sort.Sort(sort.Reverse(snapMetaSlice(snapMeta)))
+
+    return snapMeta, nil
+
+# readMeta is used to read the meta data for a given named backup
+func (f: ref FileSnapshotStore) readMeta(name: str) -> (ref fileSnapshotMeta, error):
+    # Open the meta file
+    metaPath := filepath.Join(f.path, name, metaFilePath)
+    fh := os.Open(metaPath)?
+    defer func():
+        _ = fh.Close()
+
+    # Buffer the file IO
+    buffered := bufio.NewReader(fh)
+
+    # Read in the JSON
+    meta := ref fileSnapshotMeta()
+    dec := json.NewDecoder(buffered)
+    dec.Decode(meta)?
+    return meta, nil
+
+# Open takes a snapshot ID and returns a ReadCloser for that snapshot.
+func (f: ref FileSnapshotStore) Open(id: str) -> (ref SnapshotMeta, io.ReadCloser, error):
+    # Get the metadata
+    meta, err := f.readMeta(id)
+    if err != nil:
+        f.logger.Error("failed to get meta data to open snapshot", "error", err)
+        return nil, nil, err
+
+    # Open the state file
+    statePath := filepath.Join(f.path, id, stateFilePath)
+    fh, err := os.Open(statePath)
+    if err != nil:
+        f.logger.Error("failed to open state file", "error", err)
+        return nil, nil, err
+
+    # Create a CRC64 hash
+    stateHash := crc64.New(crc64.MakeTable(crc64.ECMA))
+
+    # Compute the hash
+    _, err = io.Copy(stateHash, fh)
+    if err != nil:
+        f.logger.Error("failed to read state file", "error", err)
+        _ = fh.Close()
+        return nil, nil, err
+
+    # Verify the hash
+    computed := stateHash.Sum(nil)
+    if not bytes.Equal(meta.CRC, computed):
+        f.logger.Error("CRC checksum failed", "stored", meta.CRC, "computed", computed)
+        _ = fh.Close()
+        return nil, nil, e"CRC mismatch"
+
+    # Seek to the start
+    _, err = fh.Seek(0, 0)
+    if err != nil:
+        f.logger.Error("state file seek failed", "error", err)
+        _ = fh.Close()
+        return nil, nil, err
+
+    # Return a buffered file
+    buffered := ref bufferedFile(
+        bh=bufio.NewReader(fh),
+        fh=fh,
+    )
+
+    return ref meta.SnapshotMeta, buffered, nil
+
+# ReapSnapshots reaps any snapshots beyond the retain count.
+func (f: ref FileSnapshotStore) ReapSnapshots() -> error:
+    snapshots, err := f.getSnapshots()
+    if err != nil:
+        f.logger.Error("failed to get snapshots", "error", err)
+        return err
+
+    for i in range(f.retain, len(snapshots)):
+        path := filepath.Join(f.path, snapshots[i].ID)
+        f.logger.Info("reaping snapshot", "path", path)
+        if os.RemoveAll(path) fails as err:
+            f.logger.Error("failed to reap snapshot", "path", path, "error", err)
+            return err
+    return nil
+
+# ID returns the ID of the snapshot, can be used with Open()
+# after the snapshot is finalized.
+func (s: ref FileSnapshotSink) ID() -> str:
+    return s.meta.ID
+
+# Write is used to append to the state file. We write to the
+# buffered IO object to reduce the amount of context switches.
+func (s: ref FileSnapshotSink) Write(b: slice[byte]) -> (int, error):
+    return s.buffered.Write(b)
+
+# Close is used to indicate a successful end.
+func (s: ref FileSnapshotSink) Close() -> error:
+    # Make sure close is idempotent
+    if s.closed:
+        return nil
+    s.closed = true
+
+    # Close the open handles
+    if s.finalize() fails as err:
+        s.logger.Error("failed to finalize snapshot", "error", err)
+        if os.RemoveAll(s.dir) fails as delErr:
+            s.logger.Error("failed to delete temporary snapshot directory", "path", s.dir, "error", delErr)
+            return delErr
+        return err
+
+    # Write out the meta data
+    if s.writeMeta() fails as err:
+        s.logger.Error("failed to write metadata", "error", err)
+        return err
+
+    # Move the directory into place
+    newPath := strings.TrimSuffix(s.dir, tmpSuffix)
+    if os.Rename(s.dir, newPath) fails as err:
+        s.logger.Error("failed to move snapshot into place", "error", err)
+        return err
+
+    if not s.noSync and runtime.GOOS != "windows": # skipping fsync for directory entry edits on Windows, only needed for *nix style file systems
+        parentFH, err := os.Open(s.parentDir)
+        if err != nil:
+            s.logger.Error("failed to open snapshot parent directory", "path", s.parentDir, "error", err)
+            return err
+        defer func():
+            _ = parentFH.Close()
+
+        err = parentFH.Sync()
+        if err != nil:
+            s.logger.Error("failed syncing parent directory", "path", s.parentDir, "error", err)
+            return err
+
+    # Reap any old snapshots
+    s.store.ReapSnapshots()?
+
+    return nil
+
+# Cancel is used to indicate an unsuccessful end.
+func (s: ref FileSnapshotSink) Cancel() -> error:
+    # Make sure close is idempotent
+    if s.closed:
+        return nil
+    s.closed = true
+
+    # Close the open handles
+    if s.finalize() fails as err:
+        s.logger.Error("failed to finalize snapshot", "error", err)
+        return err
+
+    # Attempt to remove all artifacts
+    return os.RemoveAll(s.dir)
+
+# finalize is used to close all of our resources.
+func (s: ref FileSnapshotSink) finalize() -> error:
+    # Flush any remaining data
+    s.buffered.Flush()?
+
+    # Sync to force fsync to disk
+    if not s.noSync:
+        s.stateFile.Sync()?
+
+    # Get the file size
+    stat, statErr := s.stateFile.Stat()
+
+    # Close the file
+    s.stateFile.Close()?
+
+    # Set the file size, check after we close
+    if statErr != nil:
+        return statErr
+    s.meta.Size = stat.Size()
+
+    # Set the CRC
+    s.meta.CRC = s.stateHash.Sum(nil)
+    return nil
+
+# writeMeta is used to write out the metadata we have.
+func (s: ref FileSnapshotSink) writeMeta() -> error:
+    # Open the meta file
+    metaPath := filepath.Join(s.dir, metaFilePath)
+    fh := os.Create(metaPath)?
+    defer func():
+        _ = fh.Close()
+
+    # Buffer the file IO
+    buffered := bufio.NewWriter(fh)
+
+    # Write out as JSON
+    enc := json.NewEncoder(buffered)
+    enc.Encode(ref s.meta)?
+
+    buffered.Flush()?
+
+    if not s.noSync:
+        fh.Sync()?
+
+    return nil
+
+# Implement the sort interface for slice[ref fileSnapshotMeta].
+func (s: snapMetaSlice) Len() -> int:
+    return len(s)
+
+func (s: snapMetaSlice) Less(i, j: int) -> bool:
+    if s[i].Term != s[j].Term:
+        return s[i].Term < s[j].Term
+    if s[i].Index != s[j].Index:
+        return s[i].Index < s[j].Index
+    return s[i].ID < s[j].ID
+
+func (s: snapMetaSlice) Swap(i, j: int):
+    s[i], s[j] = s[j], s[i]
