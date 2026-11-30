@@ -1,0 +1,93 @@
+# Copyright IBM Corp. 2013, 2025
+# SPDX-License-Identifier: MPL-2.0
+# Ported from Go to Pun.
+
+import bytes, io, sync
+
+# InmemSnapshotStore implements the SnapshotStore interface and
+# retains only the most recent snapshot
+struct InmemSnapshotStore(sync.RWMutex):
+    latest: ref InmemSnapshotSink
+    hasSnapshot: bool
+
+# InmemSnapshotSink implements SnapshotSink in memory
+struct InmemSnapshotSink:
+    meta: SnapshotMeta
+    contents: ref bytes.Buffer
+
+# NewInmemSnapshotStore creates a blank new InmemSnapshotStore
+func NewInmemSnapshotStore() -> ref InmemSnapshotStore:
+    return ref InmemSnapshotStore(
+        latest=ref InmemSnapshotSink(
+            contents=ref bytes.Buffer(),
+        ),
+    )
+
+# Create replaces the stored snapshot with a new one using the given args
+func (m: ref InmemSnapshotStore) Create(version: SnapshotVersion, index, term: uint64,
+        configuration: Configuration, configurationIndex: uint64, trans: Transport) -> (SnapshotSink, error):
+    # We only support version 1 snapshots at this time.
+    if version != 1:
+        return nil, e"unsupported snapshot version {version}"
+
+    name := snapshotName(term, index)
+
+    m.Lock()
+    defer m.Unlock()
+
+    sink := ref InmemSnapshotSink(
+        meta=SnapshotMeta(
+            Version=version,
+            ID=name,
+            Index=index,
+            Term=term,
+            Peers=encodePeers(configuration, trans),
+            Configuration=configuration,
+            ConfigurationIndex=configurationIndex,
+        ),
+        contents=ref bytes.Buffer(),
+    )
+    m.hasSnapshot = true
+    m.latest = sink
+
+    return sink, nil
+
+# List returns the latest snapshot taken
+func (m: ref InmemSnapshotStore) List() -> (slice[ref SnapshotMeta], error):
+    m.RLock()
+    defer m.RUnlock()
+
+    if not m.hasSnapshot:
+        return slice[ref SnapshotMeta](), nil
+    return [ref m.latest.meta], nil
+
+# Open wraps an io.ReadCloser around the snapshot contents
+func (m: ref InmemSnapshotStore) Open(id: str) -> (ref SnapshotMeta, io.ReadCloser, error):
+    m.RLock()
+    defer m.RUnlock()
+
+    if m.latest.meta.ID != id:
+        return nil, nil, e"[ERR] snapshot: failed to open snapshot id: {id}"
+
+    # Make a copy of the contents, since a bytes.Buffer can only be read
+    # once.
+    contents := bytes.NewBuffer(m.latest.contents.Bytes())
+    return ref m.latest.meta, io.NopCloser(contents), nil
+
+# Write appends the given bytes to the snapshot contents
+func (s: ref InmemSnapshotSink) Write(p: slice[byte]) -> (int, error):
+    written, err := s.contents.Write(p)
+    s.meta.Size += int64(written)
+    return written, err
+
+# Close updates the Size and is otherwise a no-op
+func (s: ref InmemSnapshotSink) Close() -> error:
+    return nil
+
+# ID returns the ID of the SnapshotMeta
+func (s: ref InmemSnapshotSink) ID() -> str:
+    return s.meta.ID
+
+# Cancel returns successfully with a nil error
+func (s: ref InmemSnapshotSink) Cancel() -> error:
+    return nil
